@@ -211,7 +211,7 @@ async function main() {
       AADHAAR_ENCRYPTION_KEY: crypto.randomBytes(32).toString('base64'),
       VITE_API_PROXY_TARGET: apiUrl
     };
-    const apiServer = spawn(process.execPath, [path.join(serverDirectory, 'node_modules', 'tsx', 'dist', 'cli.mjs'), 'src/server.ts'], {
+    const apiServer = spawn(process.execPath, ['src/server.js'], {
       cwd: serverDirectory, env: environment, stdio: ['ignore', 'pipe', 'pipe']
     });
     const webServer = spawn(process.execPath, [path.join(root, 'node_modules', 'vite', 'bin', 'vite.js'), '--host', '127.0.0.1', '--port', String(webPort), '--strictPort'], {
