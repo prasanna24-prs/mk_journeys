@@ -1,16 +1,8 @@
 import React from 'react';
-import { Seat } from '../types/seat';
 import { InteractiveSeat } from './InteractiveSeat';
 import { Compass, ShieldAlert } from 'lucide-react';
 
-interface VehicleLayoutProps {
-  seats: Seat[];
-  selectedSeatNumbers: number[];
-  onSeatSelect: (seat: Seat) => void;
-  onDisabledClick: (seat: Seat, reason: 'booked' | 'locked' | 'unavailable' | 'unknown') => void;
-}
-
-export const VehicleLayout: React.FC<VehicleLayoutProps> = ({
+export const VehicleLayout = ({
   seats,
   selectedSeatNumbers,
   onSeatSelect,
@@ -64,4 +56,3 @@ export const VehicleLayout: React.FC<VehicleLayoutProps> = ({
     </div>
   );
 };
-

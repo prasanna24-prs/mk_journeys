@@ -1,22 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle, ArrowLeft, Info, RefreshCw } from 'lucide-react';
-import { Seat } from '../types/seat';
 import { SEAT_LAYOUT, seatService } from '../services/seatService';
 import { VehicleLayout } from './VehicleLayout';
 import { SeatLegend } from './SeatLegend';
 import { BookingSummary } from './BookingSummary';
 
-type Customer = { id: string; name: string; email: string; phone?: string };
-type Notice = { kind: 'success' | 'error' | 'info'; text: string };
-interface SeatSelectionPageProps {
-  user: Customer | null;
-  onNavigate: (path: string) => void;
-  onNotice: (notice: Notice) => void;
-}
-
-export const SeatSelectionPage: React.FC<SeatSelectionPageProps> = ({ user, onNavigate, onNotice }) => {
-  const [seats, setSeats] = useState<Seat[]>([]);
-  const [selected, setSelected] = useState<number[]>(() => (sessionStorage.getItem('mk:selectedSeats') || '').split(',').filter(Boolean).map(Number));
+export const SeatSelectionPage = ({ user, onNavigate, onNotice }) => {
+  const [seats, setSeats] = useState([]);
+  const [selected, setSelected] = useState(() => (sessionStorage.getItem('mk:selectedSeats') || '').split(',').filter(Boolean).map(Number));
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
   const [lockSeconds, setLockSeconds] = useState(300);
@@ -61,7 +52,7 @@ export const SeatSelectionPage: React.FC<SeatSelectionPageProps> = ({ user, onNa
     const updateRemaining = () => {
       const deadlines = selected
         .map((number) => displaySeats.find((seat) => seat.number === number)?.lockedUntil)
-        .filter((deadline): deadline is number => typeof deadline === 'number');
+        .filter((deadline) => typeof deadline === 'number');
       if (deadlines.length) {
         setLockSeconds(Math.max(0, Math.floor((Math.min(...deadlines) - Date.now()) / 1000)));
       } else {
@@ -105,10 +96,10 @@ export const SeatSelectionPage: React.FC<SeatSelectionPageProps> = ({ user, onNa
       });
       onNotice({ kind: 'success', text: `Seat ${target} is held for your request.` });
       loadSeats();
-    }).catch((reason: unknown) => onNotice({ kind: 'error', text: reason instanceof Error ? reason.message : 'That seat could not be held.' }));
+    }).catch((reason) => onNotice({ kind: 'error', text: reason instanceof Error ? reason.message : 'That seat could not be held.' }));
   }, [displaySeats, loading, loadSeats, onNotice, user]);
 
-  const selectSeat = async (seat: Seat) => {
+  const selectSeat = async (seat) => {
     if (!bookingOpen) {
       onNotice({ kind: 'info', text: 'Booking is currently unavailable. Please check back later.' });
       return;
@@ -145,7 +136,7 @@ export const SeatSelectionPage: React.FC<SeatSelectionPageProps> = ({ user, onNa
     }
   };
 
-  const removeSeat = async (number: number) => {
+  const removeSeat = async (number) => {
     try {
       await seatService.releaseSeatLock(number);
       const remaining = selected.filter((seat) => seat !== number);
@@ -157,7 +148,7 @@ export const SeatSelectionPage: React.FC<SeatSelectionPageProps> = ({ user, onNa
     }
   };
 
-  const disabledSeat = (seat: Seat, reason: 'booked' | 'locked' | 'unavailable' | 'unknown') => {
+  const disabledSeat = (seat, reason) => {
     const text = reason === 'booked'
       ? `Seat ${seat.number} has already been booked.`
       : reason === 'locked'
@@ -182,7 +173,7 @@ export const SeatSelectionPage: React.FC<SeatSelectionPageProps> = ({ user, onNa
     onNavigate('/passenger-details');
   };
 
-  const formatTimer = (seconds: number) => `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+  const formatTimer = (seconds) => `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
 
   return <main className="seat-selection-page">
     <div className="seat-page-heading">

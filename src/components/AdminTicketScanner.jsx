@@ -1,41 +1,9 @@
-import { FormEvent, useCallback, useEffect, useRef, useState } from 'react';
-import { BrowserQRCodeReader, IScannerControls } from '@zxing/browser';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { BrowserQRCodeReader } from '@zxing/browser';
 import { Camera, CameraOff, Check, CircleAlert, RotateCcw, ScanLine, Search, ShieldCheck } from 'lucide-react';
 import { apiUrl } from '../services/api';
 
-type ScanStatus =
-  | 'VALID'
-  | 'PAYMENT_PENDING'
-  | 'BOOKING_PENDING'
-  | 'CANCELLED'
-  | 'REVOKED'
-  | 'INVALID_QR_CODE'
-  | 'EXPIRED_TOKEN';
-
-type ScanResult = {
-  result: ScanStatus;
-  scanTimestamp: string;
-  previousScan: { result: string; scannedAt: string; administrator: string } | null;
-  booking: null | {
-    reference: string;
-    ticketId: string | null;
-    bookingStatus: string;
-    bookingDate: string;
-    passengers: Array<{
-      fullName: string;
-      email: string;
-      phone: string;
-      address: string;
-      emergencyContactName: string;
-      emergencyContactNumber: string;
-      seatNumber: number;
-    }>;
-    payment: { status: string; verifiedAt: string | null };
-    ticket: { issuedAt: string; revokedAt: string | null; valid: boolean } | null;
-  };
-};
-
-const statusLabels: Record<ScanStatus, string> = {
+const statusLabels = {
   VALID: 'VALID — confirmed booking and verified payment',
   PAYMENT_PENDING: 'PAYMENT PENDING',
   BOOKING_PENDING: 'BOOKING PENDING',
@@ -45,7 +13,7 @@ const statusLabels: Record<ScanStatus, string> = {
   EXPIRED_TOKEN: 'EXPIRED TOKEN'
 };
 
-function lookupValue(rawValue: string): { token: string } | { reference: string } {
+function lookupValue(rawValue) {
   const value = rawValue.trim();
   if (/^MK-[A-Z0-9]{6,20}$/i.test(value)) return { reference: value.toUpperCase() };
   try {
@@ -58,7 +26,7 @@ function lookupValue(rawValue: string): { token: string } | { reference: string 
   return { token: value };
 }
 
-function formatDate(value: string | null | undefined): string {
+function formatDate(value) {
   if (!value) return '—';
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? '—' : new Intl.DateTimeFormat('en-IN', {
@@ -67,7 +35,7 @@ function formatDate(value: string | null | undefined): string {
   }).format(date);
 }
 
-async function submitTicketVerification(value: string): Promise<ScanResult> {
+async function submitTicketVerification(value) {
   const response = await fetch(apiUrl('/api/admin/tickets/verify'), {
     method: 'POST',
     credentials: 'include',
@@ -78,7 +46,7 @@ async function submitTicketVerification(value: string): Promise<ScanResult> {
   if (!response.ok) {
     throw new Error(typeof payload.message === 'string' ? payload.message : 'Ticket verification could not be completed.');
   }
-  return payload as ScanResult;
+  return payload;
 }
 
 export function AdminTicketScanner() {
@@ -87,9 +55,9 @@ export function AdminTicketScanner() {
   const [lookupError, setLookupError] = useState('');
   const [lookupLoading, setLookupLoading] = useState(false);
   const [lookupText, setLookupText] = useState('');
-  const [result, setResult] = useState<ScanResult | null>(null);
-  const videoRef = useRef<HTMLVideoElement>(null);
-  const controlsRef = useRef<IScannerControls | null>(null);
+  const [result, setResult] = useState(null);
+  const videoRef = useRef(null);
+  const controlsRef = useRef(null);
   const mountedRef = useRef(false);
   const scanningRef = useRef(false);
   const detectionHandledRef = useRef(false);
@@ -106,7 +74,7 @@ export function AdminTicketScanner() {
     if (mountedRef.current) setCameraActive(false);
   }, []);
 
-  const verify = useCallback(async (value: string) => {
+  const verify = useCallback(async (value) => {
     setLookupError('');
     setResult(null);
     setLookupLoading(true);
@@ -173,7 +141,7 @@ export function AdminTicketScanner() {
     };
   }, []);
 
-  const submitManualLookup = (event: FormEvent<HTMLFormElement>) => {
+  const submitManualLookup = (event) => {
     event.preventDefault();
     if (!lookupText.trim() || lookupLoading) return;
     stopScanner();

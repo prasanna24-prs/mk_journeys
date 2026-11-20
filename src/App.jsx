@@ -1,4 +1,4 @@
-import React, { FormEvent, useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowDown, ArrowRight, ArrowUpRight, BadgeCheck, BusFront, Eye, EyeOff,
   Building2, CalendarDays, Check, ChevronRight, CircleHelp, Compass,
@@ -11,12 +11,8 @@ import { apiUrl } from './services/api';
 import './styles/SeatSelection.css';
 import './styles/Site.css';
 
-type Customer = { id: string; name: string; email: string; phone?: string; role?: 'CUSTOMER' | 'ADMIN' };
-type RouteState = { path: string; search: string };
-type Notice = { kind: 'success' | 'error' | 'info'; text: string };
-type PaymentStatus = 'PENDING' | 'INSTRUCTIONS_SENT' | 'REPORTED' | 'VERIFIED' | 'REFUND_PENDING' | 'REFUNDED';
-const paymentStatuses: PaymentStatus[] = ['PENDING', 'INSTRUCTIONS_SENT', 'REPORTED', 'VERIFIED', 'REFUND_PENDING', 'REFUNDED'];
-const paymentActionLabels: Record<PaymentStatus, string> = {
+const paymentStatuses = ['PENDING', 'INSTRUCTIONS_SENT', 'REPORTED', 'VERIFIED', 'REFUND_PENDING', 'REFUNDED'];
+const paymentActionLabels = {
   PENDING: 'Pending',
   INSTRUCTIONS_SENT: 'Instructions sent',
   REPORTED: 'Payment reported',
@@ -35,19 +31,20 @@ const AdminTicketScanner = React.lazy(() =>
 );
 
 class ApiError extends Error {
-  constructor(message: string, public readonly status: number) {
+  constructor(message, status) {
     super(message);
     this.name = 'ApiError';
+    this.status = status;
   }
 }
 
-async function api<T>(url: string, init?: RequestInit): Promise<T> {
+async function api(url, init) {
   const response = await fetch(apiUrl(url), {
     ...init,
     credentials: 'include',
     headers: { 'Content-Type': 'application/json', ...init?.headers }
   });
-  if (response.status === 204) return undefined as T;
+  if (response.status === 204) return undefined;
   const contentType = response.headers.get('content-type') || '';
   if (!contentType.includes('json')) {
     throw new ApiError(`The booking API returned a non-JSON response (HTTP ${response.status}). Verify that the API service is running and configured.`, response.status);
@@ -56,14 +53,14 @@ async function api<T>(url: string, init?: RequestInit): Promise<T> {
   if (!response.ok) {
     throw new ApiError(typeof payload.message === 'string' ? payload.message : 'The service is temporarily unavailable.', response.status);
   }
-  return payload as T;
+  return payload;
 }
 
-function routeNow(): RouteState {
+function routeNow() {
   return { path: window.location.pathname, search: window.location.search };
 }
 
-function safeAdminDestination(value: string | null): string | null {
+function safeAdminDestination(value) {
   if (!value || !value.startsWith('/') || value.startsWith('//') || value.includes('\\')) return null;
   try {
     const destination = new URL(value, window.location.origin);
@@ -74,11 +71,11 @@ function safeAdminDestination(value: string | null): string | null {
   }
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+function isRecord(value) {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
-function parseProfileBookings(value: unknown): Array<Record<string, unknown>> {
+function parseProfileBookings(value) {
   if (!isRecord(value) || !Array.isArray(value.bookings)) {
     throw new Error('Booking history returned invalid data. Please reload and try again.');
   }
@@ -98,45 +95,45 @@ function parseProfileBookings(value: unknown): Array<Record<string, unknown>> {
   });
 }
 
-function isPaymentStatus(value: unknown): value is PaymentStatus {
+function isPaymentStatus(value) {
   return paymentStatuses.some((status) => status === value);
 }
 
-function parseAdminListResponse(value: unknown, key: string, title: string, paginated: boolean) {
+function parseAdminListResponse(value, key, title, paginated) {
   if (!isRecord(value) || !Array.isArray(value[key])) {
     throw new Error(`${title} returned an invalid response. Please reload and try again.`);
   }
-  const items = value[key] as unknown[];
+  const items = value[key];
   if (items.some((item) => !isRecord(item))) {
     throw new Error(`${title} returned an invalid response. Please reload and try again.`);
   }
   if (key === 'payments' && items.some((item) => {
     if (!isRecord(item) || !isPaymentStatus(item.status) || !Array.isArray(item.allowedTransitions)) return true;
-    return item.allowedTransitions.some((status: unknown) => !isPaymentStatus(status));
+    return item.allowedTransitions.some((status) => !isPaymentStatus(status));
   })) {
     throw new Error(`${title} returned invalid payment transitions. Please reload and try again.`);
   }
-  if (!paginated) return { records: value[key] as Array<Record<string, unknown>>, pageInfo: null };
+  if (!paginated) return { records: value[key], pageInfo: null };
   const { page, pageSize, total } = value;
   if (![page, pageSize, total].every((item) => typeof item === 'number' && Number.isSafeInteger(item) && item >= 0) || Number(page) < 1 || Number(pageSize) < 1) {
     throw new Error(`${title} returned invalid pagination data. Please reload and try again.`);
   }
   return {
-    records: value[key] as Array<Record<string, unknown>>,
+    records: value[key],
     pageInfo: { page: Number(page), pageSize: Number(pageSize), total: Number(total) }
   };
 }
 
-function AppHeader({ user, routeKey, onNavigate }: { user: Customer | null; routeKey: string; onNavigate: (path: string) => void }) {
+function AppHeader({ user, routeKey, onNavigate }) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [adminAccessVisible, setAdminAccessVisible] = useState(false);
-  const logoAreaRef = useRef<HTMLDivElement>(null);
-  const logoButtonRef = useRef<HTMLButtonElement>(null);
-  const adminAccessButtonRef = useRef<HTMLButtonElement>(null);
-  const navigationTimerRef = useRef<number | null>(null);
-  const touchClickTimerRef = useRef<number | null>(null);
+  const logoAreaRef = useRef(null);
+  const logoButtonRef = useRef(null);
+  const adminAccessButtonRef = useRef(null);
+  const navigationTimerRef = useRef(null);
+  const touchClickTimerRef = useRef(null);
   const lastTouchTapRef = useRef(0);
-  const touchStartRef = useRef<{ x: number; y: number; time: number } | null>(null);
+  const touchStartRef = useRef(null);
   const suppressTouchClickRef = useRef(false);
 
   const clearNavigationTimer = () => {
@@ -146,14 +143,14 @@ function AppHeader({ user, routeKey, onNavigate }: { user: Customer | null; rout
     }
   };
   const dismissAdminAccess = () => setAdminAccessVisible(false);
-  const go = (path: string) => {
+  const go = (path) => {
     setMenuOpen(false);
     dismissAdminAccess();
     clearNavigationTimer();
     onNavigate(path);
   };
 
-  const handleLogoClick = (event: React.MouseEvent<HTMLButtonElement>) => {
+  const handleLogoClick = (event) => {
     if (suppressTouchClickRef.current && event.detail !== 0) {
       event.preventDefault();
       suppressTouchClickRef.current = false;
@@ -180,12 +177,12 @@ function AppHeader({ user, routeKey, onNavigate }: { user: Customer | null; rout
     }, 500);
   };
 
-  const handleLogoTouchStart = (event: React.TouchEvent<HTMLButtonElement>) => {
+  const handleLogoTouchStart = (event) => {
     const touch = event.touches[0];
     if (touch) touchStartRef.current = { x: touch.clientX, y: touch.clientY, time: Date.now() };
   };
 
-  const handleLogoTouchEnd = (event: React.TouchEvent<HTMLButtonElement>) => {
+  const handleLogoTouchEnd = (event) => {
     const touch = event.changedTouches[0];
     const start = touchStartRef.current;
     touchStartRef.current = null;
@@ -216,10 +213,10 @@ function AppHeader({ user, routeKey, onNavigate }: { user: Customer | null; rout
 
   useEffect(() => {
     if (!adminAccessVisible) return;
-    const handleOutsidePointerDown = (event: PointerEvent) => {
-      if (!logoAreaRef.current?.contains(event.target as Node)) dismissAdminAccess();
+    const handleOutsidePointerDown = (event) => {
+      if (!logoAreaRef.current?.contains(event.target)) dismissAdminAccess();
     };
-    const handleKeyDown = (event: KeyboardEvent) => {
+    const handleKeyDown = (event) => {
       if (event.key === 'Escape') {
         dismissAdminAccess();
         logoButtonRef.current?.focus();
@@ -293,7 +290,7 @@ function AppHeader({ user, routeKey, onNavigate }: { user: Customer | null; rout
   );
 }
 
-function HomePage({ onNavigate }: { onNavigate: (path: string) => void }) {
+function HomePage({ onNavigate }) {
   return (
     <>
       <main>
@@ -362,7 +359,7 @@ function HomePage({ onNavigate }: { onNavigate: (path: string) => void }) {
   );
 }
 
-function SiteFooter({ onNavigate }: { onNavigate: (path: string) => void }) {
+function SiteFooter({ onNavigate }) {
   return <footer className="site-footer"><div className="footer-main content-wrap">
     <div><button className="brand-lockup footer-brand" onClick={() => onNavigate('/')} aria-label="MK Journeys home"><img className="brand-logo-image footer-brand-logo" src="/images/mk-journeys-logo.png" alt="MK JOURNEYS Logo" /></button><p>Shared roads. New connections. Stories that stay with you.</p></div>
     <div className="footer-links"><span>EXPLORE</span><button onClick={() => onNavigate('/seats')}>Choose seats</button><button onClick={() => onNavigate('/booking')}>Booking status</button><button onClick={() => onNavigate('/profile')}>Your profile</button><button onClick={() => onNavigate('/privacy')}>Privacy</button><button onClick={() => onNavigate('/terms')}>Terms</button></div>
@@ -370,16 +367,14 @@ function SiteFooter({ onNavigate }: { onNavigate: (path: string) => void }) {
   </div><div className="footer-bottom content-wrap"><span>© {new Date().getFullYear()} MK JOURNEYS</span><span>Thoughtfully travelling, together.</span><button onClick={() => onNavigate('/admin/login')}>Admin</button></div></footer>;
 }
 
-function AuthPage({ admin = false, onNavigate, onLogin, onNotice }: {
-  admin?: boolean; onNavigate: (path: string) => void; onLogin: (user: Customer) => void; onNotice: (notice: Notice) => void;
-}) {
+function AuthPage({ admin = false, onNavigate, onLogin, onNotice }) {
   const [register, setRegister] = useState(!admin && window.location.pathname === '/register');
   const [forgot, setForgot] = useState(!admin && window.location.pathname === '/forgot-password');
   const reset = !admin && window.location.pathname === '/reset-password';
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [passwordVisible, setPasswordVisible] = useState(false);
-  const submit = async (event: FormEvent<HTMLFormElement>) => {
+  const submit = async (event) => {
     event.preventDefault();
     setLoading(true); setError('');
     const form = new FormData(event.currentTarget);
@@ -401,7 +396,7 @@ function AuthPage({ admin = false, onNavigate, onLogin, onNotice }: {
         onNavigate('/login');
         return;
       }
-      const result = await api<{ user?: Customer; verificationRequired?: boolean }>(admin ? '/api/admin/auth/login' : register ? '/api/auth/register' : '/api/auth/login', {
+      const result = await api(admin ? '/api/admin/auth/login' : register ? '/api/auth/register' : '/api/auth/login', {
         method: 'POST', body: JSON.stringify(body)
       });
       if (register && result.verificationRequired) {
@@ -441,12 +436,12 @@ function AuthPage({ admin = false, onNavigate, onLogin, onNotice }: {
   </main>;
 }
 
-function PassengerDetailsPage({ user, onNavigate, onNotice }: { user: Customer | null; onNavigate: (path: string) => void; onNotice: (notice: Notice) => void }) {
+function PassengerDetailsPage({ user, onNavigate, onNotice }) {
   const seats = (sessionStorage.getItem('mk:selectedSeats') || '').split(',').filter(Boolean).map(Number);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
-  const idempotencyKey = useRef<string | null>(null);
-  const submit = async (event: FormEvent<HTMLFormElement>) => {
+  const idempotencyKey = useRef(null);
+  const submit = async (event) => {
     event.preventDefault();
     if (!user) { onNavigate(`/login?next=${encodeURIComponent('/passenger-details')}`); return; }
     setPending(true); setError('');
@@ -462,7 +457,7 @@ function PassengerDetailsPage({ user, onNavigate, onNotice }: { user: Customer |
       aadhaarNumber: form.get(`passengers[${index}].aadhaarNumber`)
     }));
     try {
-      const result = await api<{ booking: { id: string; reference: string } }>('/api/bookings', {
+      const result = await api('/api/bookings', {
         method: 'POST',
         body: JSON.stringify({
           seats,
@@ -506,9 +501,9 @@ function PassengerDetailsPage({ user, onNavigate, onNotice }: { user: Customer |
   </div></main>;
 }
 
-function BookingPage({ route, onNavigate }: { route: RouteState; onNavigate: (path: string) => void }) {
+function BookingPage({ route, onNavigate }) {
   const reference = route.path.split('/').filter(Boolean)[1] || new URLSearchParams(route.search).get('ref') || sessionStorage.getItem('mk:lastBooking') || '';
-  const [booking, setBooking] = useState<Record<string, unknown> | null>(null);
+  const [booking, setBooking] = useState(null);
   const [error, setError] = useState('');
   const status = typeof booking?.status === 'string' ? booking.status : '';
   const confirmed = status === 'CONFIRMED';
@@ -517,9 +512,9 @@ function BookingPage({ route, onNavigate }: { route: RouteState; onNavigate: (pa
   useEffect(() => {
     if (!reference) return;
     let active = true;
-    const loadBooking = () => api<{ booking: Record<string, unknown> }>(`/api/bookings/${encodeURIComponent(reference)}`)
+    const loadBooking = () => api(`/api/bookings/${encodeURIComponent(reference)}`)
       .then((result) => { if (active) { setBooking(result.booking); setError(''); } })
-      .catch((reason: unknown) => { if (active) setError(reason instanceof Error ? reason.message : 'Unable to load booking.'); });
+      .catch((reason) => { if (active) setError(reason instanceof Error ? reason.message : 'Unable to load booking.'); });
     loadBooking();
     const interval = window.setInterval(loadBooking, 5000);
     return () => { active = false; window.clearInterval(interval); };
@@ -533,24 +528,14 @@ function BookingPage({ route, onNavigate }: { route: RouteState; onNavigate: (pa
   </div></main>;
 }
 
-interface TicketVerification {
-  valid: boolean;
-  reference: string;
-  ticketId: string;
-  status: string;
-  paymentStatus: string;
-  bookedAt: string;
-  passengers: { name: string; seatNumber: number }[];
-}
-
-function TicketVerificationPage({ token }: { token: string }) {
-  const [ticket, setTicket] = useState<TicketVerification | null>(null);
+function TicketVerificationPage({ token }) {
+  const [ticket, setTicket] = useState(null);
   const [error, setError] = useState('');
   useEffect(() => {
     let active = true;
-    api<TicketVerification>(`/api/tickets/verify/${encodeURIComponent(token)}`)
+    api(`/api/tickets/verify/${encodeURIComponent(token)}`)
       .then((result) => { if (active) { setTicket(result); setError(''); } })
-      .catch((reason: unknown) => {
+      .catch((reason) => {
         if (active) {
           setError(reason instanceof Error
             ? reason.message
@@ -581,7 +566,7 @@ function TicketVerificationPage({ token }: { token: string }) {
   </div></main>;
 }
 
-function VerifyEmailPage({ onNavigate, onNotice }: { onNavigate: (path: string) => void; onNotice: (notice: Notice) => void }) {
+function VerifyEmailPage({ onNavigate, onNotice }) {
   const [message, setMessage] = useState('Verifying your email address…');
   const [email, setEmail] = useState(() => sessionStorage.getItem('mk:verificationEmail') || '');
   const [sending, setSending] = useState(false);
@@ -597,14 +582,14 @@ function VerifyEmailPage({ onNavigate, onNotice }: { onNavigate: (path: string) 
         sessionStorage.removeItem('mk:verificationEmail');
         setMessage('Your email address is verified. You can now sign in.');
       })
-      .catch((reason: unknown) => setMessage(reason instanceof Error ? reason.message : 'Email verification could not be completed.'));
+      .catch((reason) => setMessage(reason instanceof Error ? reason.message : 'Email verification could not be completed.'));
   }, []);
-  const resend = async (event: FormEvent<HTMLFormElement>) => {
+  const resend = async (event) => {
     event.preventDefault();
     setSending(true);
     setError('');
     try {
-      const result = await api<{ message: string }>('/api/auth/resend-verification', {
+      const result = await api('/api/auth/resend-verification', {
         method: 'POST',
         body: JSON.stringify({ email })
       });
@@ -618,7 +603,7 @@ function VerifyEmailPage({ onNavigate, onNotice }: { onNavigate: (path: string) 
   return <main className="subpage-shell"><div className="access-prompt"><span className="status-icon"><BadgeCheck /></span><div className="section-kicker">EMAIL VERIFICATION</div><h1>Verify your account</h1><p role="status">{message}</p><form className="site-form" onSubmit={resend}><label>Email address<input name="email" type="email" autoComplete="email" maxLength={254} required value={email} onChange={(event) => setEmail(event.target.value)} /></label>{error && <div className="form-error" role="alert">{error}</div>}<button className="button" type="submit" disabled={sending}>{sending ? 'Requesting…' : 'Resend verification email'} <ArrowRight size={17} /></button></form><button className="outline-button" onClick={() => { onNotice({ kind: 'info', text: 'Sign in using your verified email address.' }); onNavigate('/login'); }}>Continue to sign in</button></div></main>;
 }
 
-function PolicyPage({ privacy, onNavigate }: { privacy: boolean; onNavigate: (path: string) => void }) {
+function PolicyPage({ privacy, onNavigate }) {
   return <main className="subpage-shell"><div className="content-wrap policy-wrap">
     <button className="back-link" onClick={() => onNavigate('/')}><ArrowDown className="back-arrow" size={16} /> Back to home</button>
     <div className="page-heading"><div className="section-kicker">MK JOURNEYS</div><h1>{privacy ? 'Privacy information' : 'Booking terms'}</h1><p>{privacy ? 'How information is used within the Strangers Trip booking experience.' : 'Important information about requesting a place on an MK JOURNEYS Strangers Trip.'}</p></div>
@@ -627,7 +612,7 @@ function PolicyPage({ privacy, onNavigate }: { privacy: boolean; onNavigate: (pa
   </div></main>;
 }
 
-function TicketPreviewModal({ reference, onClose }: { reference: string; onClose: () => void }) {
+function TicketPreviewModal({ reference, onClose }) {
   const [ticketHtml, setTicketHtml] = useState('');
   const [previewError, setPreviewError] = useState('');
   const [previewLoading, setPreviewLoading] = useState(true);
@@ -636,8 +621,8 @@ function TicketPreviewModal({ reference, onClose }: { reference: string; onClose
   const [downloading, setDownloading] = useState(false);
   const [retryCount, setRetryCount] = useState(0);
   const [closing, setClosing] = useState(false);
-  const closeButtonRef = useRef<HTMLButtonElement>(null);
-  const closeTimerRef = useRef<number | null>(null);
+  const closeButtonRef = useRef(null);
+  const closeTimerRef = useRef(null);
   const closingRef = useRef(false);
 
   const requestClose = useCallback(() => {
@@ -652,7 +637,7 @@ function TicketPreviewModal({ reference, onClose }: { reference: string; onClose
     const opener = document.activeElement;
     document.body.style.overflow = 'hidden';
     closeButtonRef.current?.focus();
-    const handleKeyDown = (event: KeyboardEvent) => {
+    const handleKeyDown = (event) => {
       if (event.key === 'Escape') requestClose();
     };
     window.addEventListener('keydown', handleKeyDown);
@@ -813,13 +798,13 @@ function TicketPreviewModal({ reference, onClose }: { reference: string; onClose
   </div>;
 }
 
-function ProfilePage({ user, authReady, authError, onNavigate, onLogout, onUserUpdate }: { user: Customer | null; authReady: boolean; authError: string; onNavigate: (path: string) => void; onLogout: () => void; onUserUpdate: (user: Customer) => void }) {
-  const [bookings, setBookings] = useState<Array<Record<string, unknown>>>([]);
+function ProfilePage({ user, authReady, authError, onNavigate, onLogout, onUserUpdate }) {
+  const [bookings, setBookings] = useState([]);
   const [bookingsLoading, setBookingsLoading] = useState(true);
   const [bookingError, setBookingError] = useState('');
   const [profileError, setProfileError] = useState('');
-  const [ticketPreviewReference, setTicketPreviewReference] = useState<string | null>(null);
-  const [cancellationPending, setCancellationPending] = useState<string | null>(null);
+  const [ticketPreviewReference, setTicketPreviewReference] = useState(null);
+  const [cancellationPending, setCancellationPending] = useState(null);
   const [editingProfile, setEditingProfile] = useState(false);
   const [saving, setSaving] = useState(false);
   const userId = user?.id;
@@ -838,7 +823,7 @@ function ProfilePage({ user, authReady, authError, onNavigate, onLogout, onUserU
     }
     const loadBookings = async () => {
       try {
-        const result = await api<unknown>('/api/bookings/my-bookings', { signal: controller.signal });
+        const result = await api('/api/bookings/my-bookings', { signal: controller.signal });
         if (active) setBookings(parseProfileBookings(result));
       } catch (reason) {
         if (active && !controller.signal.aborted) {
@@ -857,11 +842,11 @@ function ProfilePage({ user, authReady, authError, onNavigate, onLogout, onUserU
   const closeTicketPreview = useCallback(() => setTicketPreviewReference(null), []);
   if (!authReady) return <main className="subpage-shell"><div className="content-wrap profile-wrap"><p className="profile-lead" role="status">Loading your account…</p></div></main>;
   if (!user) return <AccessPrompt onNavigate={onNavigate} error={authError} />;
-  const saveProfile = async (event: FormEvent<HTMLFormElement>) => {
+  const saveProfile = async (event) => {
     event.preventDefault(); setSaving(true); setProfileError('');
     const form = new FormData(event.currentTarget);
     try {
-      const result = await api<unknown>('/api/profile', { method: 'PUT', body: JSON.stringify({ name: form.get('name'), phone: form.get('phone') }) });
+      const result = await api('/api/profile', { method: 'PUT', body: JSON.stringify({ name: form.get('name'), phone: form.get('phone') }) });
       if (
         !isRecord(result) ||
         !isRecord(result.profile) ||
@@ -877,11 +862,11 @@ function ProfilePage({ user, authReady, authError, onNavigate, onLogout, onUserU
     } catch (reason) { setProfileError(reason instanceof Error ? reason.message : 'Profile could not be updated.'); }
     finally { setSaving(false); }
   };
-  const requestCancellation = async (reference: string) => {
+  const requestCancellation = async (reference) => {
     setBookingError('');
     setCancellationPending(reference);
     try {
-      const result = await api<unknown>(`/api/bookings/${encodeURIComponent(reference)}/cancel`, { method: 'POST', body: JSON.stringify({}) });
+      const result = await api(`/api/bookings/${encodeURIComponent(reference)}/cancel`, { method: 'POST', body: JSON.stringify({}) });
       if (!isRecord(result) || !isRecord(result.booking) || typeof result.booking.status !== 'string') {
         throw new Error('Cancellation request returned invalid data. Please reload and try again.');
       }
@@ -924,41 +909,35 @@ function ProfilePage({ user, authReady, authError, onNavigate, onLogout, onUserU
   </div></main>;
 }
 
-function AccessPrompt({ onNavigate, error }: { onNavigate: (path: string) => void; error?: string }) {
+function AccessPrompt({ onNavigate, error }) {
   return <main className="subpage-shell"><div className="access-prompt"><span className="status-icon"><LockKeyhole /></span><div className="section-kicker">ACCOUNT ACCESS</div><h1>Sign in to continue</h1><p>Your account is required to view personal booking information.</p>{error && <div className="inline-error" role="alert">{error}</div>}<button className="button" onClick={() => onNavigate('/login')}>Sign in <ArrowRight size={17} /></button></div></main>;
 }
 
-function AdminPage({ route, onNavigate, user, onLogout, onUserUpdate }: {
-  route: RouteState;
-  onNavigate: (path: string) => void;
-  user: Customer | null;
-  onLogout: () => void | Promise<void>;
-  onUserUpdate: (user: Customer) => void;
-}) {
-  const [stats, setStats] = useState<Record<string, unknown> | null>(null);
-  const [records, setRecords] = useState<Array<Record<string, unknown>>>([]);
+function AdminPage({ route, onNavigate, user, onLogout, onUserUpdate }) {
+  const [stats, setStats] = useState(null);
+  const [records, setRecords] = useState([]);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
   const [pendingId, setPendingId] = useState('');
   const [query, setQuery] = useState('');
   const [page, setPage] = useState(1);
-  const [pageInfo, setPageInfo] = useState<{ page: number; pageSize: number; total: number } | null>(null);
+  const [pageInfo, setPageInfo] = useState(null);
   const [settingsDirty, setSettingsDirty] = useState(false);
   const requestedSection = route.path.split('/')[2] || 'dashboard';
   const section = requestedSection === 'trips' ? 'dashboard' : requestedSection;
-  const navigateAdmin = (path: string) => {
+  const navigateAdmin = (path) => {
     if (settingsDirty && !window.confirm('You have unsaved settings. Leave this page and discard them?')) return;
     setSettingsDirty(false);
     onNavigate(path);
   };
-  const updateAdminProfile = (profile: AdminSecurityData['profile']) => {
+  const updateAdminProfile = (profile) => {
     if (user) onUserUpdate({ ...user, ...profile });
   };
   useEffect(() => {
     if (section !== 'settings') setSettingsDirty(false);
     setPage(1);
   }, [section]);
-  const endpoints: Record<string, { url: string; key: string; title: string; paginated?: boolean }> = {
+  const endpoints = {
     bookings: { url: '/api/admin/bookings', key: 'bookings', title: 'Booking requests', paginated: true },
     passengers: { url: '/api/admin/passengers', key: 'passengers', title: 'Passengers', paginated: true },
     seats: { url: '/api/admin/seats', key: 'seats', title: 'Seat allocation' },
@@ -974,12 +953,12 @@ function AdminPage({ route, onNavigate, user, onLogout, onUserUpdate }: {
     setPageInfo(null);
     if (section === 'dashboard') {
       setLoading(true);
-      api<unknown>('/api/admin/dashboard', { signal: controller.signal }).then((result) => {
+      api('/api/admin/dashboard', { signal: controller.signal }).then((result) => {
         if (!isRecord(result) || !isRecord(result.dashboard)) {
           throw new Error('Dashboard returned an invalid response. Please reload and try again.');
         }
         setStats(result.dashboard);
-      }).catch((reason: unknown) => {
+      }).catch((reason) => {
         if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : 'Unable to load the dashboard.');
       }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
       return () => controller.abort();
@@ -993,16 +972,16 @@ function AdminPage({ route, onNavigate, user, onLogout, onUserUpdate }: {
     const params = new URLSearchParams({ page: String(page), pageSize: '50' });
     if (section === 'passengers' && query.trim()) params.set('q', query.trim());
     const url = config.paginated ? `${config.url}?${params.toString()}` : config.url;
-    api<unknown>(url, { signal: controller.signal }).then((result) => {
+    api(url, { signal: controller.signal }).then((result) => {
       const parsed = parseAdminListResponse(result, config.key, config.title, Boolean(config.paginated));
       setRecords(parsed.records);
       setPageInfo(parsed.pageInfo);
-    }).catch((reason: unknown) => {
+    }).catch((reason) => {
       if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : `Unable to load ${config.title.toLowerCase()}.`);
     }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
   }, [route.path, section, page, query]);
-  const updateBooking = async (id: string, status: 'CONFIRMED' | 'REJECTED' | 'CANCELLED' | 'REFUND_PENDING' | 'REFUNDED') => {
+  const updateBooking = async (id, status) => {
     setPendingId(id); setError('');
     try {
       await api(`/api/admin/bookings/${encodeURIComponent(id)}/status`, { method: 'PUT', body: JSON.stringify({ status }) });
@@ -1010,10 +989,10 @@ function AdminPage({ route, onNavigate, user, onLogout, onUserUpdate }: {
     } catch (reason) { setError(reason instanceof Error ? reason.message : 'The booking status could not be updated.'); }
     finally { setPendingId(''); }
   };
-  const updatePayment = async (reference: string, status: PaymentStatus) => {
+  const updatePayment = async (reference, status) => {
     setPendingId(reference); setError('');
     try {
-      const result = await api<{ payment: Record<string, unknown> }>(`/api/admin/payments/${encodeURIComponent(reference)}/status`, {
+      const result = await api(`/api/admin/payments/${encodeURIComponent(reference)}/status`, {
         method: 'PUT',
         body: JSON.stringify({ status })
       });
@@ -1028,11 +1007,11 @@ function AdminPage({ route, onNavigate, user, onLogout, onUserUpdate }: {
     } catch (reason) { setError(reason instanceof Error ? reason.message : 'Payment status could not be updated.'); }
     finally { setPendingId(''); }
   };
-  const updateSeat = async (number: number, enabled: boolean) => {
+  const updateSeat = async (number, enabled) => {
     const id = String(number);
     setPendingId(id); setError('');
     try {
-      const result = await api<{ seat: Record<string, unknown> }>(`/api/admin/seats/${number}`, {
+      const result = await api(`/api/admin/seats/${number}`, {
         method: 'PUT',
         body: JSON.stringify({ enabled })
       });
@@ -1041,7 +1020,7 @@ function AdminPage({ route, onNavigate, user, onLogout, onUserUpdate }: {
     finally { setPendingId(''); }
   };
   const config = endpoints[section];
-  const fieldMap: Record<string, string[]> = {
+  const fieldMap = {
     bookings: ['reference', 'customerName', 'seats', 'status', 'createdAt'],
     passengers: ['name', 'email', 'phone', 'seatNumber', 'bookingStatus', 'bookingReference'],
     seats: ['number', 'status', 'enabled', 'bookingReference'],
@@ -1074,7 +1053,7 @@ function AdminPage({ route, onNavigate, user, onLogout, onUserUpdate }: {
           const recordId = String(record.id || record.reference || index);
           const paymentReference = String(record.bookingReference);
           return <tr key={recordId}>
-            {displayFields.map((field) => <td key={field}>{Array.isArray(record[field]) ? (record[field] as unknown[]).join(', ') : String(record[field] ?? '—')}</td>)}
+            {displayFields.map((field) => <td key={field}>{Array.isArray(record[field]) ? record[field].join(', ') : String(record[field] ?? '—')}</td>)}
             {section === 'bookings' && <td className="admin-actions">{['PENDING','UNDER_REVIEW'].includes(String(record.status)) && <><button disabled={pendingId === recordId} onClick={() => updateBooking(recordId, 'CONFIRMED')}>Approve</button><button disabled={pendingId === recordId} onClick={() => updateBooking(recordId, 'REJECTED')}>Reject</button></>}{record.status === 'CANCELLATION_REQUESTED' && <><button disabled={pendingId === recordId} onClick={() => updateBooking(recordId, 'CONFIRMED')}>Restore booking</button><button disabled={pendingId === recordId} onClick={() => updateBooking(recordId, 'CANCELLED')}>Cancel booking</button></>}{record.status === 'CANCELLED' && <button disabled={pendingId === recordId} onClick={() => updateBooking(recordId, 'REFUND_PENDING')}>Start refund</button>}{record.status === 'REFUND_PENDING' && <button disabled={pendingId === recordId} onClick={() => updateBooking(recordId, 'REFUNDED')}>Mark refunded</button>}{typeof record.whatsAppUrl === 'string' && <a href={record.whatsAppUrl} target="_blank" rel="noreferrer">Open WhatsApp</a>}</td>}
             {section === 'payments' && <td className="admin-actions">{Array.isArray(record.allowedTransitions) && record.allowedTransitions.filter(isPaymentStatus).map((nextStatus) => <button key={nextStatus} disabled={pendingId === paymentReference} onClick={() => updatePayment(paymentReference, nextStatus)}>{paymentActionLabels[nextStatus]}</button>)}</td>}
             {section === 'seats' && <td className="admin-actions">{record.status === 'AVAILABLE' && <button disabled={pendingId === String(record.number)} onClick={() => updateSeat(Number(record.number), false)}>Disable seat</button>}{record.status === 'UNAVAILABLE' && <button disabled={pendingId === String(record.number)} onClick={() => updateSeat(Number(record.number), true)}>Enable seat</button>}</td>}
@@ -1090,48 +1069,15 @@ function AdminPage({ route, onNavigate, user, onLogout, onUserUpdate }: {
   </div></main>;
 }
 
-type AdminSettings = {
-  companyName: string;
-  websiteName: string;
-  contactEmail: string;
-  contactPhone: string;
-  whatsappPhone: string;
-  logoDataUrl: string;
-  maintenanceMode: boolean;
-  bookingsEnabled: boolean;
-  announcementMessage: string;
-  maxPassengersPerBooking: number;
-  seatLockMinutes: number;
-  allowCancellationRequests: boolean;
-  cancellationPolicy: string;
-  ticketFooter: string;
-};
-
-type AdminSecurityData = {
-  profile: { id: string; name: string; email: string; phone: string };
-  sessions: Array<{ id: string; createdAt: string; expiresAt: string; current: boolean }>;
-  loginHistory: Array<{ createdAt: string }>;
-  capabilities: {
-    sessionTimeoutHours: number;
-    twoFactorAuthentication: boolean;
-    failedLoginHistory: boolean;
-  };
-};
-
-type SettingsCategory = 'general' | 'booking' | 'payment' | 'ticket' | 'security';
-
-function AdminSettingsPage({ onDirtyChange, onProfileUpdated }: {
-  onDirtyChange: (dirty: boolean) => void;
-  onProfileUpdated: (profile: AdminSecurityData['profile']) => void;
-}) {
-  const [settings, setSettings] = useState<AdminSettings | null>(null);
-  const [savedSettings, setSavedSettings] = useState<AdminSettings | null>(null);
-  const [category, setCategory] = useState<SettingsCategory>('general');
+function AdminSettingsPage({ onDirtyChange, onProfileUpdated }) {
+  const [settings, setSettings] = useState(null);
+  const [savedSettings, setSavedSettings] = useState(null);
+  const [category, setCategory] = useState('general');
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
-  const [security, setSecurity] = useState<AdminSecurityData | null>(null);
+  const [security, setSecurity] = useState(null);
   const [securityLoading, setSecurityLoading] = useState(false);
   const [securityError, setSecurityError] = useState('');
   const [securityMessage, setSecurityMessage] = useState('');
@@ -1142,13 +1088,13 @@ function AdminSettingsPage({ onDirtyChange, onProfileUpdated }: {
 
   useEffect(() => {
     let active = true;
-    api<{ settings: AdminSettings }>('/api/admin/settings')
+    api('/api/admin/settings')
       .then((result) => {
         if (!active) return;
         setSettings(result.settings);
         setSavedSettings(result.settings);
       })
-      .catch((reason: unknown) => {
+      .catch((reason) => {
         if (active) setError(reason instanceof Error ? reason.message : 'Settings could not be loaded.');
       })
       .finally(() => { if (active) setLoading(false); });
@@ -1159,7 +1105,7 @@ function AdminSettingsPage({ onDirtyChange, onProfileUpdated }: {
 
   useEffect(() => {
     if (!dirty) return;
-    const warnBeforeLeave = (event: BeforeUnloadEvent) => {
+    const warnBeforeLeave = (event) => {
       event.preventDefault();
       event.returnValue = '';
     };
@@ -1172,21 +1118,21 @@ function AdminSettingsPage({ onDirtyChange, onProfileUpdated }: {
     let active = true;
     setSecurityLoading(true);
     setSecurityError('');
-    api<AdminSecurityData>('/api/admin/security')
+    api('/api/admin/security')
       .then((result) => {
         if (!active) return;
         setSecurity(result);
         setProfileName(result.profile.name);
         setProfilePhone(result.profile.phone);
       })
-      .catch((reason: unknown) => {
+      .catch((reason) => {
         if (active) setSecurityError(reason instanceof Error ? reason.message : 'Security information could not be loaded.');
       })
       .finally(() => { if (active) setSecurityLoading(false); });
     return () => { active = false; };
   }, [category]);
 
-  const updateSetting = <K extends keyof AdminSettings>(key: K, value: AdminSettings[K]) => {
+  const updateSetting = (key, value) => {
     setSettings((current) => current ? { ...current, [key]: value } : current);
     setMessage('');
     setError('');
@@ -1198,7 +1144,7 @@ function AdminSettingsPage({ onDirtyChange, onProfileUpdated }: {
     setMessage('');
     setError('');
     try {
-      const result = await api<{ settings: AdminSettings }>('/api/admin/settings', {
+      const result = await api('/api/admin/settings', {
         method: 'PUT',
         body: JSON.stringify(settings)
       });
@@ -1220,12 +1166,12 @@ function AdminSettingsPage({ onDirtyChange, onProfileUpdated }: {
     setMessage('Unsaved changes were discarded.');
   };
 
-  const saveProfile = async (event: FormEvent<HTMLFormElement>) => {
+  const saveProfile = async (event) => {
     event.preventDefault();
     setSecurityError('');
     setSecurityMessage('');
     try {
-      const result = await api<{ profile: AdminSecurityData['profile'] }>('/api/profile', {
+      const result = await api('/api/profile', {
         method: 'PUT',
         body: JSON.stringify({ name: profileName, phone: profilePhone })
       });
@@ -1237,7 +1183,7 @@ function AdminSettingsPage({ onDirtyChange, onProfileUpdated }: {
     }
   };
 
-  const changePassword = async (event: FormEvent<HTMLFormElement>) => {
+  const changePassword = async (event) => {
     event.preventDefault();
     setSecurityError('');
     setSecurityMessage('');
@@ -1257,7 +1203,7 @@ function AdminSettingsPage({ onDirtyChange, onProfileUpdated }: {
     }
   };
 
-  const revokeSession = async (sessionId: string) => {
+  const revokeSession = async (sessionId) => {
     if (!window.confirm('Revoke this session? The device will need to sign in again.')) return;
     setSecurityError('');
     setSecurityMessage('');
@@ -1273,7 +1219,7 @@ function AdminSettingsPage({ onDirtyChange, onProfileUpdated }: {
     }
   };
 
-  const categories: Array<{ id: SettingsCategory; label: string; icon: React.ReactNode; description: string }> = [
+  const categories = [
     { id: 'general', label: 'General / Business Settings', icon: <Building2 size={16} />, description: 'Company information and website controls.' },
     { id: 'booking', label: 'Booking Settings', icon: <CalendarDays size={16} />, description: 'Booking limits and cancellation requests.' },
     { id: 'payment', label: 'Payment Settings', icon: <CreditCard size={16} />, description: 'Manual payment workflow and verification.' },
@@ -1405,13 +1351,13 @@ function AdminSettingsPage({ onDirtyChange, onProfileUpdated }: {
   </section>;
 }
 
-export const App: React.FC = () => {
-  const [route, setRoute] = useState<RouteState>(routeNow);
-  const [user, setUser] = useState<Customer | null>(null);
-  const [notice, setNotice] = useState<Notice | null>(null);
+export const App = () => {
+  const [route, setRoute] = useState(routeNow);
+  const [user, setUser] = useState(null);
+  const [notice, setNotice] = useState(null);
   const [authReady, setAuthReady] = useState(false);
   const [authError, setAuthError] = useState('');
-  const navigate = useCallback((path: string) => {
+  const navigate = useCallback((path) => {
     const [pathname, search = ''] = path.split('?');
     if (pathname === '/#experience') {
       window.history.pushState({}, '', '/#experience');
@@ -1435,9 +1381,9 @@ export const App: React.FC = () => {
   useEffect(() => {
     const handlePop = () => setRoute(routeNow());
     window.addEventListener('popstate', handlePop);
-    api<{ user: Customer }>('/api/auth/me')
+    api('/api/auth/me')
       .then((result) => setUser(result.user))
-      .catch((reason: unknown) => {
+      .catch((reason) => {
         setUser(null);
         setAuthError(reason instanceof ApiError && reason.status === 401
           ? ''

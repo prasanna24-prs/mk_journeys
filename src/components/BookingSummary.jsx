@@ -1,16 +1,12 @@
 import React from 'react';
 import { ArrowRight, Clock, Trash2 } from 'lucide-react';
 
-interface BookingSummaryProps {
-  selectedSeats: number[];
-  onRemoveSeat: (seatNumber: number) => void;
-  onContinue: () => void;
-  lockTimerRemaining?: string;
-  isSubmitting?: boolean;
-}
-
-export const BookingSummary: React.FC<BookingSummaryProps> = ({
-  selectedSeats, onRemoveSeat, onContinue, lockTimerRemaining, isSubmitting = false
+export const BookingSummary = ({
+  selectedSeats,
+  onRemoveSeat,
+  onContinue,
+  lockTimerRemaining,
+  isSubmitting = false
 }) => {
   const sortedSeats = [...selectedSeats].sort((a, b) => a - b);
   return (

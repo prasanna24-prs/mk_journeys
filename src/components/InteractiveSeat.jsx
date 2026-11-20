@@ -1,22 +1,14 @@
 import React, { useId, useState, useEffect } from 'react';
-import { Seat, SeatStatus } from '../types/seat';
 import { Lock, Check, X, Ban } from 'lucide-react';
 
-interface InteractiveSeatProps {
-  seat: Seat;
-  isSelected: boolean;
-  onSelect: (seat: Seat) => void;
-  onDisabledClick: (seat: Seat, reason: 'booked' | 'locked' | 'unavailable' | 'unknown') => void;
-}
-
-export const InteractiveSeat: React.FC<InteractiveSeatProps> = ({
+export const InteractiveSeat = ({
   seat,
   isSelected,
   onSelect,
   onDisabledClick
 }) => {
-  const [remainingTime, setRemainingTime] = useState<string>('');
-  const [isHovered, setIsHovered] = useState<boolean>(false);
+  const [remainingTime, setRemainingTime] = useState('');
+  const [isHovered, setIsHovered] = useState(false);
   const glowId = useId();
 
   // Timer for temporarily locked seats
@@ -27,7 +19,7 @@ export const InteractiveSeat: React.FC<InteractiveSeatProps> = ({
     }
 
     const updateTimer = () => {
-      const diff = Math.max(0, seat.lockedUntil! - Date.now());
+      const diff = Math.max(0, seat.lockedUntil - Date.now());
       if (diff <= 0) {
         setRemainingTime('0:00');
         return;
@@ -42,7 +34,7 @@ export const InteractiveSeat: React.FC<InteractiveSeatProps> = ({
     return () => clearInterval(interval);
   }, [seat.status, seat.lockedUntil]);
 
-  const effectiveStatus: SeatStatus = isSelected ? 'selected' : seat.status;
+  const effectiveStatus = isSelected ? 'selected' : seat.status;
   const isClickable = seat.status === 'available' || isSelected;
 
   const activate = () => {
@@ -69,12 +61,12 @@ export const InteractiveSeat: React.FC<InteractiveSeatProps> = ({
     onSelect(seat);
   };
 
-  const handleClick = (e: React.MouseEvent) => {
+  const handleClick = (e) => {
     e.stopPropagation();
     activate();
   };
 
-  const handleKeyDown = (e: React.KeyboardEvent) => {
+  const handleKeyDown = (e) => {
     if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault();
       activate();
@@ -283,4 +275,3 @@ export const InteractiveSeat: React.FC<InteractiveSeatProps> = ({
     </div>
   );
 };
-

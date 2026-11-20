@@ -4,11 +4,7 @@ import './IntroLoader.css';
 const INTRO_SESSION_KEY = 'mkJourneysIntroPlayed';
 const INTRO_VIDEO_PATH = '/videos/mk-journeys-intro.mp4';
 
-type IntroLoaderProps = {
-  applicationReady: boolean;
-};
-
-export function IntroLoader({ applicationReady }: IntroLoaderProps) {
+export function IntroLoader({ applicationReady }) {
   const [shouldPlay] = useState(() => {
     try {
       if (sessionStorage.getItem(INTRO_SESSION_KEY) === 'true') return false;
@@ -21,11 +17,11 @@ export function IntroLoader({ applicationReady }: IntroLoaderProps) {
   const [visible, setVisible] = useState(shouldPlay);
   const [fading, setFading] = useState(false);
   const [completed, setCompleted] = useState(false);
-  const videoRef = useRef<HTMLVideoElement>(null);
+  const videoRef = useRef(null);
   const completedRef = useRef(false);
   const fallbackRef = useRef(false);
-  const safetyTimerRef = useRef<number | null>(null);
-  const fadeTimerRef = useRef<number | null>(null);
+  const safetyTimerRef = useRef(null);
+  const fadeTimerRef = useRef(null);
 
   const dismissAfterFade = () => {
     if (fadeTimerRef.current !== null) window.clearTimeout(fadeTimerRef.current);

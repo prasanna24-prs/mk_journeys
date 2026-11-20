@@ -1,13 +1,7 @@
 import React from 'react';
-import { Seat } from '../types/seat';
 import { Lock, Check, X, Sparkles, Ban } from 'lucide-react';
 
-interface SeatLegendProps {
-  seats: Seat[];
-  selectedCount: number;
-}
-
-export const SeatLegend: React.FC<SeatLegendProps> = ({ seats, selectedCount }) => {
+export const SeatLegend = ({ seats, selectedCount }) => {
   const bookedCount = seats.filter((s) => s.status === 'booked').length;
   const lockedCount = seats.filter((s) => s.status === 'locked').length;
   const unavailableCount = seats.filter((s) => s.status === 'unavailable').length;
@@ -79,4 +73,3 @@ export const SeatLegend: React.FC<SeatLegendProps> = ({ seats, selectedCount }) 
     </div>
   );
 };
-
