@@ -712,13 +712,12 @@ button { color: inherit; }
   .auth-art-copy p { font-size: 10px; margin: 0; }
   .auth-panel { padding: 20px 24px 30px; }
   .auth-form-wrap { margin: 36px auto 0; padding: 10px 0 20px; }
-  .seat-selection-page { padding: 28px 14px 52px; }
+  .seat-selection-page { padding: 28px 14px calc(96px + env(safe-area-inset-bottom, 0px)); }
   .seat-page-heading { margin-bottom: 20px; }
   .seat-page-heading .back-link { margin-bottom: 21px; }
   .seat-selection-main-grid { grid-template-columns: minmax(0,1fr); gap: 14px; }
   .vehicle-stage-card { padding: 9px; }
   .vehicle-container { width: min(100%,430px); }
-  .booking-summary-panel { position: static; }
   .summary-card-content { padding: 18px; }
   .status-card { padding: 18px; }
   .status-actions { flex-direction: column; }
