@@ -1,0 +1,265 @@
+/* ==========================================================================
+   MK JOURNEYS — Premium Animation System
+   ========================================================================== */
+
+/* ── Page Transitions ──────────────────────────────────────────────────── */
+
+.page-enter {
+  animation: page-fade-in 0.38s cubic-bezier(0.2, 0.72, 0.24, 1) both;
+}
+
+.page-exit {
+  animation: page-fade-out 0.22s ease both;
+  pointer-events: none;
+}
+
+@keyframes page-fade-in {
+  from {
+    opacity: 0;
+    transform: translateY(14px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes page-fade-out {
+  from {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(-8px);
+  }
+}
+
+/* ── Mobile Nav Slide ───────────────────────────────────────────────────── */
+
+.site-nav.is-open {
+  animation: nav-slide-in 0.26s cubic-bezier(0.2, 0.72, 0.24, 1) both;
+}
+
+@keyframes nav-slide-in {
+  from {
+    opacity: 0;
+    transform: translateY(-8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* ── Scroll Reveal Initial States ──────────────────────────────────────── */
+/* GSAP sets these at animation time; these classes can be used as fallbacks */
+
+.reveal-hidden {
+  opacity: 0;
+  transform: translateY(28px);
+}
+
+/* ── Section Kicker Entrance ───────────────────────────────────────────── */
+
+.section-kicker {
+  animation: kicker-in 0.45s cubic-bezier(0.2, 0.72, 0.24, 1) both;
+}
+
+/* ── Notice / Toast ─────────────────────────────────────────────────────── */
+
+.site-notice {
+  animation: notice-in 0.3s cubic-bezier(0.2, 0.72, 0.24, 1) both;
+}
+
+/* Keep existing keyframes from Site.css — no duplicate needed */
+
+/* ── Button micro-interactions (enhancement layer) ─────────────────────── */
+/* Primary .button already has transitions in Site.css.
+   This extends to outline-button and nav action buttons. */
+
+.outline-button {
+  transition: transform 0.2s ease, border-color 0.2s ease,
+    color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.outline-button:hover:not(:disabled) {
+  transform: translateY(-2px);
+}
+
+.outline-button:active:not(:disabled) {
+  transform: translateY(0) scale(0.98);
+}
+
+/* Nav account / text buttons */
+.site-nav > button:not(.button) {
+  transition: color 0.18s ease, transform 0.18s ease;
+}
+
+.site-nav > button:not(.button):hover {
+  transform: translateY(-1px);
+}
+
+/* Mobile menu toggle */
+.mobile-menu-toggle {
+  transition: background 0.18s ease, border-color 0.18s ease,
+    transform 0.18s ease;
+}
+
+.mobile-menu-toggle:hover {
+  background: rgba(244, 140, 6, 0.08);
+  border-color: rgba(244, 140, 6, 0.3);
+}
+
+.mobile-menu-toggle:active {
+  transform: scale(0.94);
+}
+
+/* Back link */
+.back-link {
+  transition: color 0.18s ease, transform 0.18s ease;
+}
+
+.back-link:hover {
+  transform: translateX(-3px);
+}
+
+/* Inline / text links */
+.text-link,
+.inline-link {
+  transition: color 0.2s ease, transform 0.2s ease;
+}
+
+.text-link:hover,
+.inline-link:hover {
+  transform: translateX(2px);
+}
+
+/* ── Card hover enhancements ────────────────────────────────────────────── */
+
+.value-card {
+  transition: transform 0.28s cubic-bezier(0.2, 0.72, 0.24, 1),
+    border-color 0.28s ease, background 0.28s ease, box-shadow 0.28s ease;
+}
+
+.profile-booking-item {
+  transition: transform 0.25s cubic-bezier(0.2, 0.72, 0.24, 1),
+    border-color 0.22s ease, box-shadow 0.22s ease;
+}
+
+.admin-stat {
+  transition: transform 0.25s cubic-bezier(0.2, 0.72, 0.24, 1),
+    border-color 0.22s ease, box-shadow 0.22s ease;
+}
+
+.admin-stat:hover {
+  transform: translateY(-3px);
+  border-color: rgba(244, 140, 6, 0.28);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25), 0 0 20px rgba(244, 140, 6, 0.06);
+}
+
+/* ── Form field focus animations ────────────────────────────────────────── */
+
+.site-form input,
+.site-form textarea {
+  transition: border-color 0.18s ease, box-shadow 0.18s ease;
+}
+
+.settings-field-grid input,
+.settings-message-field textarea {
+  transition: border-color 0.18s ease, box-shadow 0.18s ease;
+}
+
+/* ── Ticket modal enhancements ──────────────────────────────────────────── */
+
+.ticket-preview-close {
+  transition: border-color 0.2s ease, color 0.2s ease,
+    background 0.2s ease, transform 0.2s ease;
+}
+
+.ticket-preview-close:hover {
+  transform: scale(1.08) rotate(90deg);
+}
+
+/* ── Admin nav buttons ──────────────────────────────────────────────────── */
+
+.admin-nav button {
+  transition: color 0.18s ease, background 0.18s ease,
+    transform 0.18s ease;
+}
+
+.admin-nav button:not(.active):hover {
+  transform: translateY(-1px);
+}
+
+/* ── Booking action buttons ─────────────────────────────────────────────── */
+
+.booking-action-button {
+  transition: transform 0.2s ease, border-color 0.2s ease,
+    background 0.2s ease, box-shadow 0.2s ease;
+}
+
+/* ── Footer links ───────────────────────────────────────────────────────── */
+
+.footer-links button,
+.footer-bottom button {
+  transition: color 0.18s ease, transform 0.18s ease;
+}
+
+.footer-links button:hover,
+.footer-bottom button:hover {
+  transform: translateX(3px);
+}
+
+/* ── Hero eyebrow dot pulse ─────────────────────────────────────────────── */
+
+.eyebrow-dot {
+  animation: dot-pulse 2.4s ease-in-out infinite;
+}
+
+@keyframes dot-pulse {
+  0%, 100% { box-shadow: 0 0 8px var(--mk-orange); opacity: 1; }
+  50%       { box-shadow: 0 0 18px var(--mk-orange), 0 0 36px rgba(244, 140, 6, 0.4); opacity: 0.8; }
+}
+
+/* ── Logo admin access chip ─────────────────────────────────────────────── */
+
+.site-header .logo-admin-access {
+  transition: opacity 0.2s var(--mk-ease-standard),
+    transform 0.2s var(--mk-ease-standard),
+    visibility 0s linear 0.2s;
+}
+
+.logo-admin-access.is-visible {
+  transition-delay: 0s;
+}
+
+/* ── prefers-reduced-motion override ────────────────────────────────────── */
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  .page-enter,
+  .page-exit {
+    animation: none !important;
+    opacity: 1 !important;
+    transform: none !important;
+  }
+
+  .reveal-hidden {
+    opacity: 1 !important;
+    transform: none !important;
+  }
+
+  .eyebrow-dot {
+    animation: none !important;
+    box-shadow: 0 0 8px var(--mk-orange);
+  }
+}

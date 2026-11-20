@@ -1,4 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { useScrollReveal } from './hooks/useScrollReveal';
+import { useStaggerReveal } from './hooks/useStaggerReveal';
 import {
   ArrowDown, ArrowRight, ArrowUpRight, BadgeCheck, BusFront, Eye, EyeOff,
   Building2, CalendarDays, Check, ChevronRight, CircleHelp, Compass,
@@ -291,13 +293,19 @@ function AppHeader({ user, routeKey, onNavigate }) {
 }
 
 function HomePage({ onNavigate }) {
+  const heroContentRef = useScrollReveal({ y: 20, duration: 0.65, ease: 'power3.out' });
+  const introRef = useScrollReveal({ y: 24, duration: 0.55 });
+  const valueGridRef = useStaggerReveal('.value-card', { stagger: 0.1, y: 24 });
+  const stepsRef = useScrollReveal({ y: 24, duration: 0.55 });
+  const closingRef = useScrollReveal({ y: 20, duration: 0.5 });
+
   return (
     <>
       <main>
         <section className="home-hero">
           <div className="hero-image" aria-hidden="true" />
           <div className="hero-shade" />
-          <div className="hero-content">
+          <div className="hero-content" ref={heroContentRef}>
             <span className="eyebrow"><span className="eyebrow-dot" /> A DIFFERENT KIND OF GETAWAY</span>
             <h1>Travel together.<br /><em>Meet new people.</em><br />Make it memorable.</h1>
             <p>Good journeys begin with an open seat and a hello. Join an MK JOURNEYS Strangers Trip and share the road with people you have yet to meet.</p>
@@ -310,7 +318,7 @@ function HomePage({ onNavigate }) {
           <div className="hero-caption"><span>THE JOURNEY IS BETTER TOGETHER</span><span>MK — STRANGERS TRIP</span></div>
         </section>
 
-        <section className="intro-section content-wrap" id="experience">
+        <section className="intro-section content-wrap" id="experience" ref={introRef}>
           <div className="section-kicker">A seat at the table. A place on the journey.</div>
           <div className="intro-grid">
             <h2>More than a trip.<br /><span>A shared experience.</span></h2>
@@ -326,7 +334,7 @@ function HomePage({ onNavigate }) {
           <div className="content-wrap">
             <div className="values-heading"><div><div className="section-kicker">THE MK JOURNEYS WAY</div><h2>Good company.<br /><span>Every step of the way.</span></h2></div>
               <p>We take care of the details so you can be present for the moments that matter.</p></div>
-            <div className="value-grid">
+            <div className="value-grid" ref={valueGridRef}>
               <article className="value-card"><span className="value-icon"><Users /></span><small>01 — CONNECTION</small><h3>Group travel, naturally</h3><p>Share the journey with an open, welcoming group of fellow travellers.</p></article>
               <article className="value-card"><span className="value-icon"><ShieldCheck /></span><small>02 — CARE</small><h3>Comfort comes first</h3><p>A carefully planned experience with passenger wellbeing in mind.</p></article>
               <article className="value-card"><span className="value-icon"><Compass /></span><small>03 — DISCOVERY</small><h3>Room for the unexpected</h3><p>Make new connections and collect the little stories along the way.</p></article>
@@ -335,7 +343,7 @@ function HomePage({ onNavigate }) {
           </div>
         </section>
 
-        <section className="steps-section content-wrap">
+        <section className="steps-section content-wrap" ref={stepsRef}>
           <div className="steps-copy"><div className="section-kicker">YOUR JOURNEY STARTS HERE</div><h2>Three steps.<br /><span>One great story.</span></h2>
             <p>Booking requests are reviewed by the MK JOURNEYS team. Trip updates and any arrangements are shared directly with you.</p>
             <button type="button" className="button" onClick={() => onNavigate('/seats')}>Choose a seat <ArrowRight size={18} /></button>
@@ -347,7 +355,7 @@ function HomePage({ onNavigate }) {
           </div>
         </section>
 
-        <section className="closing-cta">
+        <section className="closing-cta" ref={closingRef}>
           <div className="closing-ornament"><Sparkles size={20} /></div>
           <div className="section-kicker">YOUR NEXT HELLO IS OUT THERE</div>
           <h2>Come for the journey.<br /><em>Stay for the people.</em></h2>
@@ -799,6 +807,7 @@ function TicketPreviewModal({ reference, onClose }) {
 }
 
 function ProfilePage({ user, authReady, authError, onNavigate, onLogout, onUserUpdate }) {
+  const bookingsListRef = useStaggerReveal('.profile-booking-item', { stagger: 0.09, y: 20, duration: 0.45 });
   const [bookings, setBookings] = useState([]);
   const [bookingsLoading, setBookingsLoading] = useState(true);
   const [bookingError, setBookingError] = useState('');
@@ -883,7 +892,7 @@ function ProfilePage({ user, authReady, authError, onNavigate, onLogout, onUserU
         {profileError && <div className="inline-error" role="alert">{profileError}</div>}
         {editingProfile && <form className="site-form profile-edit-form" onSubmit={saveProfile} aria-busy={saving}><label>Full name<input name="name" required maxLength={100} defaultValue={user.name} /></label><label>Mobile number<input name="phone" type="tel" required maxLength={20} defaultValue={user.phone || ''} /></label><button className="button" type="submit" disabled={saving}>{saving ? 'Saving…' : 'Save profile'} <Check size={15} /></button></form>}
       </section>
-      <section className="profile-bookings" aria-busy={bookingsLoading}>
+      <section className="profile-bookings" aria-busy={bookingsLoading} ref={bookingsListRef}>
         <div className="profile-section-title"><div><div className="section-kicker">BOOKING HISTORY</div><h2>Your requests</h2></div><button className="inline-link" onClick={() => onNavigate('/seats')}>New request <ArrowRight size={16} /></button></div>
         {bookingError && <div className="inline-error" role="alert">{bookingError}</div>}
         {bookingsLoading ? <div className="profile-empty" role="status">Loading your booking requests…</div> : bookings.length ? bookings.map((booking) => {
@@ -914,6 +923,7 @@ function AccessPrompt({ onNavigate, error }) {
 }
 
 function AdminPage({ route, onNavigate, user, onLogout, onUserUpdate }) {
+  const statGridRef = useStaggerReveal('.admin-stat', { stagger: 0.07, y: 18, duration: 0.45 });
   const [stats, setStats] = useState(null);
   const [records, setRecords] = useState([]);
   const [error, setError] = useState('');
@@ -1046,7 +1056,7 @@ function AdminPage({ route, onNavigate, user, onLogout, onUserUpdate }) {
   };
   return <main className="subpage-shell"><div className="content-wrap admin-wrap"><div className="admin-page-heading"><div><div className="section-kicker">PRIVATE WORKSPACE</div><h1>{section === 'settings' ? 'Settings' : section === 'scan' ? 'Scan Passenger Ticket' : section === 'dashboard' ? 'Admin dashboard' : config?.title || 'Admin tools'}</h1><p className="profile-lead">{section === 'settings' ? 'Manage your website configuration and business operations.' : section === 'scan' ? 'Verify passenger tickets against current booking and payment records.' : section === 'dashboard' ? 'Booking activity and seat allocation overview.' : 'Manage MK JOURNEYS booking operations.'}</p></div><div className="admin-profile-actions"><span className="admin-profile-label"><UserRound size={15} />{user?.name || 'Admin'}</span><button type="button" className={`admin-settings-shortcut ${section === 'settings' ? 'active' : ''}`} onClick={() => navigateAdmin('/admin/settings')} aria-label="Settings" title="Settings"><Settings size={17} /></button><button type="button" className="admin-logout-button" onClick={() => { if (!settingsDirty || window.confirm('You have unsaved settings. Leave this page and discard them?')) void onLogout(); }} aria-label="Log out of admin" title="Logout"><LogOut size={17} /></button></div></div>{error ? <div className="inline-error" role="alert">{error}</div> : null}
     <nav className="admin-nav" aria-label="Administrator sections">{[['dashboard','Dashboard'],['bookings','Bookings'],['passengers','Passengers'],['scan','Tickets'],['seats','Seats'],['payments','Payments'],['reports','Reports'],['activity-logs','Activity']].map(([path,label]) => <button className={section === path ? 'active' : ''} key={path} onClick={() => navigateAdmin(`/admin/${path}`)}>{label}</button>)}</nav>
-    {section === 'scan' ? <React.Suspense fallback={<div className="admin-empty">Opening ticket scanner…</div>}><AdminTicketScanner /></React.Suspense> : section === 'dashboard' ? loading ? <div className="admin-empty" role="status">Loading dashboard…</div> : <div className="admin-stat-grid">{[['Booking requests','totalBookings'],['Pending review','pendingBookings'],['Confirmed','confirmedBookings'],['Cancelled','cancelledBookings'],['Seats booked','allocatedSeats'],['Available seats','availableSeats'],['Temporarily locked','lockedSeats'],['Disabled seats','unavailableSeats']].map(([label,key]) => <div className="admin-stat" key={key}><span>{label}</span><strong>{stats ? String(stats[key] ?? '—') : '—'}</strong></div>)}</div> : section === 'settings' ? <AdminSettingsPage onDirtyChange={setSettingsDirty} onProfileUpdated={updateAdminProfile} /> :
+    {section === 'scan' ? <React.Suspense fallback={<div className="admin-empty">Opening ticket scanner…</div>}><AdminTicketScanner /></React.Suspense> : section === 'dashboard' ? loading ? <div className="admin-empty" role="status">Loading dashboard…</div> : <div className="admin-stat-grid" ref={statGridRef}>{[['Booking requests','totalBookings'],['Pending review','pendingBookings'],['Confirmed','confirmedBookings'],['Cancelled','cancelledBookings'],['Seats booked','allocatedSeats'],['Available seats','availableSeats'],['Temporarily locked','lockedSeats'],['Disabled seats','unavailableSeats']].map(([label,key]) => <div className="admin-stat" key={key}><span>{label}</span><strong>{stats ? String(stats[key] ?? '—') : '—'}</strong></div>)}</div> : section === 'settings' ? <AdminSettingsPage onDirtyChange={setSettingsDirty} onProfileUpdated={updateAdminProfile} /> :
       <section className="admin-data-card"><div className="admin-data-heading"><div><div className="section-kicker">MANAGEMENT</div><h2>{config?.title || 'Admin tools'}</h2></div>{['reports','passengers'].includes(section) && <button className="outline-button" onClick={downloadCsv}>{section === 'reports' ? 'Export reports CSV' : 'Export passenger CSV'}</button>}</div>
         {section === 'passengers' && <label className="admin-search">Search passengers<input value={query} onChange={(event) => { setQuery(event.target.value); setPage(1); }} placeholder="Search name, email or phone" /></label>}
         {loading ? <div className="admin-empty" role="status">Loading {config?.title.toLowerCase() || 'dashboard'}…</div> : records.length && section !== 'settings' ? <div className="admin-table-scroll"><table className="admin-table"><thead><tr>{displayFields.map((field) => <th key={field}>{field.replace(/[A-Z]/g, (letter) => ` ${letter}`).replace(/^./, (letter) => letter.toUpperCase())}</th>)}{['bookings','payments','seats'].includes(section) && <th>Actions</th>}</tr></thead><tbody>{records.map((record, index) => {
@@ -1357,6 +1367,8 @@ export const App = () => {
   const [notice, setNotice] = useState(null);
   const [authReady, setAuthReady] = useState(false);
   const [authError, setAuthError] = useState('');
+  const [pageKey, setPageKey] = useState(0);
+
   const navigate = useCallback((path) => {
     const [pathname, search = ''] = path.split('?');
     if (pathname === '/#experience') {
@@ -1367,6 +1379,7 @@ export const App = () => {
     }
     window.history.pushState({}, '', path);
     setRoute({ path: pathname, search: search ? `?${search}` : '' });
+    setPageKey((k) => k + 1);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }, []);
   const logout = useCallback(async () => {
@@ -1379,7 +1392,7 @@ export const App = () => {
     }
   }, [navigate]);
   useEffect(() => {
-    const handlePop = () => setRoute(routeNow());
+    const handlePop = () => { setRoute(routeNow()); setPageKey((k) => k + 1); };
     window.addEventListener('popstate', handlePop);
     api('/api/auth/me')
       .then((result) => setUser(result.user))
@@ -1414,20 +1427,22 @@ export const App = () => {
     <div className="app-root">
       {notice && <div className={`site-notice notice-${notice.kind}`} role="status">{notice.text}<button onClick={() => setNotice(null)} aria-label="Dismiss"><X size={16} /></button></div>}
       {!isAuth && <AppHeader user={user} routeKey={`${route.path}${route.search}`} onNavigate={navigate} />}
-      {path === '/' && <HomePage onNavigate={navigate} />}
-      {path === '/seats' && <SeatSelectionPage user={user} onNavigate={navigate} onNotice={setNotice} />}
-      {(path === '/login' || path === '/register' || path === '/forgot-password' || path === '/reset-password') && <AuthPage onNavigate={navigate} onLogin={setUser} onNotice={setNotice} />}
-      {path === '/admin' && <AuthPage admin onNavigate={navigate} onLogin={setUser} onNotice={setNotice} />}
-      {path === '/passenger-details' && <PassengerDetailsPage user={user} onNavigate={navigate} onNotice={setNotice} />}
-      {(path === '/booking' || path.startsWith('/booking/')) && <BookingPage route={route} onNavigate={navigate} />}
-      {path.startsWith('/tickets/verify/') && <TicketVerificationPage token={path.slice('/tickets/verify/'.length)} />}
-      {path === '/verify-email' && <VerifyEmailPage onNavigate={navigate} onNotice={setNotice} />}
-      {path === '/privacy' && <PolicyPage privacy onNavigate={navigate} />}
-      {path === '/terms' && <PolicyPage privacy={false} onNavigate={navigate} />}
-      {path === '/profile' && <ProfilePage user={user} authReady={authReady} authError={authError} onNavigate={navigate} onUserUpdate={setUser} onLogout={logout} />}
-      {path.startsWith('/admin') && path !== '/admin/login' && path !== '/admin' && authReady && user?.role === 'ADMIN' && <AdminPage route={route} onNavigate={navigate} user={user} onLogout={logout} onUserUpdate={setUser} />}
-      {path === '/admin/login' && <AuthPage admin onNavigate={navigate} onLogin={setUser} onNotice={setNotice} />}
-      {path !== '/seats' && path !== '/passenger-details' && path !== '/login' && path !== '/register' && path !== '/forgot-password' && path !== '/reset-password' && path !== '/verify-email' && path !== '/admin/login' && path !== '/admin' && path !== '/' && path !== '/privacy' && path !== '/terms' && !path.startsWith('/booking') && !path.startsWith('/tickets/verify/') && path !== '/profile' && !path.startsWith('/admin') && <AccessPrompt onNavigate={navigate} />}
+      <div key={pageKey} className="page-enter">
+        {path === '/' && <HomePage onNavigate={navigate} />}
+        {path === '/seats' && <SeatSelectionPage user={user} onNavigate={navigate} onNotice={setNotice} />}
+        {(path === '/login' || path === '/register' || path === '/forgot-password' || path === '/reset-password') && <AuthPage onNavigate={navigate} onLogin={setUser} onNotice={setNotice} />}
+        {path === '/admin' && <AuthPage admin onNavigate={navigate} onLogin={setUser} onNotice={setNotice} />}
+        {path === '/passenger-details' && <PassengerDetailsPage user={user} onNavigate={navigate} onNotice={setNotice} />}
+        {(path === '/booking' || path.startsWith('/booking/')) && <BookingPage route={route} onNavigate={navigate} />}
+        {path.startsWith('/tickets/verify/') && <TicketVerificationPage token={path.slice('/tickets/verify/'.length)} />}
+        {path === '/verify-email' && <VerifyEmailPage onNavigate={navigate} onNotice={setNotice} />}
+        {path === '/privacy' && <PolicyPage privacy onNavigate={navigate} />}
+        {path === '/terms' && <PolicyPage privacy={false} onNavigate={navigate} />}
+        {path === '/profile' && <ProfilePage user={user} authReady={authReady} authError={authError} onNavigate={navigate} onUserUpdate={setUser} onLogout={logout} />}
+        {path.startsWith('/admin') && path !== '/admin/login' && path !== '/admin' && authReady && user?.role === 'ADMIN' && <AdminPage route={route} onNavigate={navigate} user={user} onLogout={logout} onUserUpdate={setUser} />}
+        {path === '/admin/login' && <AuthPage admin onNavigate={navigate} onLogin={setUser} onNotice={setNotice} />}
+        {path !== '/seats' && path !== '/passenger-details' && path !== '/login' && path !== '/register' && path !== '/forgot-password' && path !== '/reset-password' && path !== '/verify-email' && path !== '/admin/login' && path !== '/admin' && path !== '/' && path !== '/privacy' && path !== '/terms' && !path.startsWith('/booking') && !path.startsWith('/tickets/verify/') && path !== '/profile' && !path.startsWith('/admin') && <AccessPrompt onNavigate={navigate} />}
+      </div>
     </div>
   </>;
 };
