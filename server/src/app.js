@@ -1,7 +1,7 @@
 import argon2 from 'argon2';
 import compression from 'compression';
 import cors from 'cors';
-import express, { NextFunction, Request, Response } from 'express';
+import express from 'express';
 import { rateLimit } from 'express-rate-limit';
 import helmet from 'helmet';
 import puppeteer from 'puppeteer';
@@ -21,30 +21,31 @@ import {
 } from './whatsapp.js';
 
 class HttpError extends Error {
-  constructor(public readonly status: number, message: string) {
+  constructor(status, message) {
     super(message);
+    this.status = status;
   }
 }
 
-const asyncRoute = (handler: (req: Request, res: Response) => Promise<unknown>) =>
-  (req: Request, res: Response, next: NextFunction) => { void handler(req, res).catch(next); };
+const asyncRoute = (handler) =>
+  (req, res, next) => { void handler(req, res).catch(next); };
 
-const requiredUser = (req: Request): NonNullable<Request['auth']> => {
+const requiredUser = (req) => {
   if (!req.auth) throw new HttpError(401, 'Sign in is required.');
   return req.auth;
 };
-const requiredCustomer = (req: Request): NonNullable<Request['auth']> => {
+const requiredCustomer = (req) => {
   const user = requiredUser(req);
   if (user.role !== UserRole.CUSTOMER) throw new HttpError(403, 'Customer access is required.');
   return user;
 };
-function readCookie(req: Request, name: string): string | undefined {
+function readCookie(req, name) {
   const pair = req.get('cookie')?.split(';').map((part) => part.trim()).find((part) => part.startsWith(`${name}=`));
   if (!pair) return undefined;
   try { return decodeURIComponent(pair.slice(name.length + 1)); } catch { return undefined; }
 }
 
-const adminOnly = (req: Request, _res: Response, next: NextFunction) => {
+const adminOnly = (req, _res, next) => {
   if (!req.auth) return next(new HttpError(401, 'Sign in is required.'));
   if (req.auth.role !== UserRole.ADMIN) return next(new HttpError(403, 'Administrator access is required.'));
   next();
@@ -59,7 +60,7 @@ const listPaginationSchema = z.object({
   page: z.coerce.number().int().min(1).max(100_000).default(1),
   pageSize: z.coerce.number().int().min(1).max(100).default(50)
 });
-const paymentTransitions: Record<PaymentStatus, PaymentStatus[]> = {
+const paymentTransitions = {
   PENDING: [PaymentStatus.INSTRUCTIONS_SENT, PaymentStatus.REPORTED],
   INSTRUCTIONS_SENT: [PaymentStatus.REPORTED, PaymentStatus.VERIFIED],
   REPORTED: [PaymentStatus.INSTRUCTIONS_SENT, PaymentStatus.VERIFIED],
@@ -86,8 +87,7 @@ const adminSettingsSchema = z.object({
   cancellationPolicy: z.string().trim().max(500),
   ticketFooter: z.string().trim().max(180)
 }).strict();
-type AdminSettings = z.infer<typeof adminSettingsSchema>;
-const defaultAdminSettings: AdminSettings = {
+const defaultAdminSettings = {
   companyName: 'MK JOURNEYS',
   websiteName: 'MK JOURNEYS',
   contactEmail: '',
@@ -121,19 +121,16 @@ const passengerSchema = z.object({
     z.string().regex(/^\d{12}$/, 'Enter a valid 12-digit Aadhaar number.').optional()
   )
 });
-const encryptedAadhaar = (value?: string) => {
+const encryptedAadhaar = (value) => {
   if (!value) return {};
   if (!config.aadhaarEncryptionKey) throw new HttpError(503, 'Aadhaar storage is unavailable until encryption is configured.');
   return { aadhaarEncrypted: encryptAadhaar(value, Buffer.from(config.aadhaarEncryptionKey, 'base64')) };
 };
-const safeUser = (user: { id: string; name: string; email: string; phone: string; role: UserRole }) => ({
+const safeUser = (user) => ({
   id: user.id, name: user.name, email: user.email, phone: user.phone, role: user.role
 });
 
 const app = express();
-interface RawBodyRequest extends Request {
-  rawBody?: Buffer;
-}
 app.disable('x-powered-by');
 app.set('trust proxy', config.nodeEnv === 'production' ? 1 : false);
 app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
@@ -151,7 +148,7 @@ app.use(express.json({
   limit: '32kb',
   type: 'application/json',
   verify(req, _res, buffer) {
-    (req as RawBodyRequest).rawBody = Buffer.from(buffer);
+    req.rawBody = Buffer.from(buffer);
   }
 }));
 
@@ -229,10 +226,10 @@ async function getFirstTrip() {
   return trip;
 }
 
-async function getAdminSettings(): Promise<AdminSettings> {
+async function getAdminSettings() {
   const stored = await prisma.appSetting.findUnique({ where: { key: 'adminSettings' }, select: { value: true } });
   if (stored) {
-    let value: unknown;
+    let value;
     try {
       value = JSON.parse(stored.value);
     } catch {
@@ -253,7 +250,7 @@ async function getAdminSettings(): Promise<AdminSettings> {
   };
 }
 
-function setSessionCookie(res: Response, token: string, expiresAt: Date) {
+function setSessionCookie(res, token, expiresAt) {
   res.cookie(config.cookieName, token, {
     httpOnly: true,
     secure: config.secureCookies,
@@ -264,18 +261,18 @@ function setSessionCookie(res: Response, token: string, expiresAt: Date) {
   });
 }
 
-async function createSession(userId: string, res: Response) {
+async function createSession(userId, res) {
   const token = newOpaqueToken();
   const expiresAt = new Date(Date.now() + config.sessionTtlHours * 60 * 60 * 1000);
   await prisma.session.create({ data: { userId, tokenHash: hashToken(token), expiresAt } });
   setSessionCookie(res, token, expiresAt);
 }
 
-async function audit(actorId: string, action: string, recordType: string, recordId: string, tx: Prisma.TransactionClient = prisma) {
+async function audit(actorId, action, recordType, recordId, tx = prisma) {
   await tx.adminActivityLog.create({ data: { actorId, action, recordType, recordId } });
 }
 
-async function mailVerification(email: string): Promise<void> {
+async function mailVerification(email) {
   if (!hasMailConfiguration) throw new HttpError(503, 'Account registration requires configured email delivery.');
   const token = newOpaqueToken();
   await prisma.emailVerificationToken.deleteMany({ where: { email } });
@@ -309,7 +306,7 @@ app.get('/api/whatsapp/webhook', webhookLimiter, (req, res, next) => {
 
 app.post('/api/whatsapp/webhook', webhookLimiter, asyncRoute(async (req, res) => {
   if (!hasWhatsAppConfiguration) throw new HttpError(404, 'Endpoint not found.');
-  if (!verifyWhatsAppWebhookSignature((req as RawBodyRequest).rawBody, req.get('x-hub-signature-256'))) {
+  if (!verifyWhatsAppWebhookSignature(req.rawBody, req.get('x-hub-signature-256'))) {
     throw new HttpError(401, 'Webhook signature is invalid.');
   }
   await processWhatsAppWebhook(req.body);
@@ -474,17 +471,17 @@ app.get('/api/seats', asyncRoute(async (_req, res) => {
     maxPassengersPerBooking: settings.maxPassengersPerBooking,
     seatLockMinutes: settings.seatLockMinutes,
     seats: seats.map((seat) => ({
-    id: seat.number,
-    number: seat.number,
-    row: seat.number >= 17 ? 5 : Math.ceil(seat.number / 4),
-    side: seat.number >= 17
-      ? seat.number < 19 ? 'left' : seat.number === 19 ? 'center' : 'right'
-      : (seat.number - 1) % 4 < 2 ? 'left' : 'right',
-    type: seat.number >= 17
-      ? seat.number === 19 ? 'center' : 'rear'
-      : (seat.number - 1) % 4 === 0 || (seat.number - 1) % 4 === 3 ? 'window' : 'aisle',
-    status: seat.assignments.length ? 'booked' : !seat.enabled ? 'unavailable' : seat.locks.length ? 'locked' : 'available',
-    ...(seat.locks[0] ? { lockedUntil: seat.locks[0].expiresAt.getTime() } : {})
+      id: seat.number,
+      number: seat.number,
+      row: seat.number >= 17 ? 5 : Math.ceil(seat.number / 4),
+      side: seat.number >= 17
+        ? seat.number < 19 ? 'left' : seat.number === 19 ? 'center' : 'right'
+        : (seat.number - 1) % 4 < 2 ? 'left' : 'right',
+      type: seat.number >= 17
+        ? seat.number === 19 ? 'center' : 'rear'
+        : (seat.number - 1) % 4 === 0 || (seat.number - 1) % 4 === 3 ? 'window' : 'aisle',
+      status: seat.assignments.length ? 'booked' : !seat.enabled ? 'unavailable' : seat.locks.length ? 'locked' : 'available',
+      ...(seat.locks[0] ? { lockedUntil: seat.locks[0].expiresAt.getTime() } : {})
     }))
   });
 }));
@@ -539,13 +536,13 @@ app.delete('/api/seats/lock', asyncRoute(async (req, res) => {
   res.status(204).end();
 }));
 
-function buildWhatsAppLink(phone: string, message: string): string | null {
+function buildWhatsAppLink(phone, message) {
   const digits = phone.replace(/\D/g, '');
   if (!digits) return null;
   return `https://wa.me/${digits}?text=${encodeURIComponent(message)}`;
 }
 
-async function getAdminPhone(): Promise<string> {
+async function getAdminPhone() {
   const setting = await prisma.appSetting.findUnique({ where: { key: 'whatsappPhone' }, select: { value: true } });
   return setting?.value || config.adminPhone;
 }
@@ -592,7 +589,7 @@ app.post('/api/bookings', bookingLimiter, asyncRoute(async (req, res) => {
   if (new Set(body.passengers.map((passenger) => passenger.email)).size !== body.passengers.length) {
     throw new HttpError(400, 'Each passenger must have a unique email address.');
   }
-  let booking: { id: string; reference: string };
+  let booking;
   try {
     booking = await prisma.$transaction(async (tx) => {
       const current = new Date();
@@ -819,23 +816,13 @@ const adminTicketScanInput = z.object({
   token: z.string().trim().min(1).max(200).optional(),
   reference: z.string().trim().min(1).max(20).optional()
 }).strict().refine((value) => Boolean(value.token) !== Boolean(value.reference));
-const adminTicketScanStatuses = [
-  'VALID',
-  'PAYMENT_PENDING',
-  'BOOKING_PENDING',
-  'CANCELLED',
-  'REVOKED',
-  'INVALID_QR_CODE',
-  'EXPIRED_TOKEN'
-] as const;
-type AdminTicketScanStatus = typeof adminTicketScanStatuses[number];
-const cancelledTicketBookingStatuses: BookingStatus[] = [
+const cancelledTicketBookingStatuses = [
   BookingStatus.CANCELLED,
   BookingStatus.REJECTED,
   BookingStatus.REFUND_PENDING,
   BookingStatus.REFUNDED
 ];
-const pendingTicketBookingStatuses: BookingStatus[] = [
+const pendingTicketBookingStatuses = [
   BookingStatus.PENDING,
   BookingStatus.UNDER_REVIEW,
   BookingStatus.CANCELLATION_REQUESTED
@@ -846,7 +833,7 @@ app.post('/api/admin/tickets/verify', adminOnly, asyncRoute(async (req, res) => 
   const parsedInput = adminTicketScanInput.safeParse(req.body);
   if (!parsedInput.success) {
     await audit(admin.userId, 'TICKET_SCAN_INVALID_QR_CODE', 'TicketScan', 'UNKNOWN');
-    res.json({ result: 'INVALID_QR_CODE' satisfies AdminTicketScanStatus, scanTimestamp: new Date().toISOString(), booking: null, previousScan: null });
+    res.json({ result: 'INVALID_QR_CODE', scanTimestamp: new Date().toISOString(), booking: null, previousScan: null });
     return;
   }
 
@@ -869,7 +856,7 @@ app.post('/api/admin/tickets/verify', adminOnly, asyncRoute(async (req, res) => 
       }
     },
     payment: { select: { status: true, verifiedAt: true } }
-  } satisfies Prisma.BookingSelect;
+  };
   const tokenRecord = scannedToken
     ? await prisma.ticketVerificationToken.findUnique({
       where: { tokenHash: hashToken(scannedToken) },
@@ -901,7 +888,7 @@ app.post('/api/admin/tickets/verify', adminOnly, asyncRoute(async (req, res) => 
   const booking = tokenRecord?.ticket.booking ?? referenceBooking ?? null;
   const ticket = tokenRecord?.ticket ?? referenceBooking?.ticket ?? null;
   const now = new Date();
-  let result: AdminTicketScanStatus;
+  let result;
 
   if (!booking || (isTokenLookup && !tokenRecord)) {
     result = 'INVALID_QR_CODE';
@@ -971,7 +958,7 @@ app.post('/api/admin/tickets/verify', adminOnly, asyncRoute(async (req, res) => 
   });
 }));
 
-async function loadIssuedTicket(req: Request, reference: string) {
+async function loadIssuedTicket(req, reference) {
   const user = requiredUser(req);
   const booking = await prisma.booking.findUnique({
     where: { reference },
@@ -986,7 +973,7 @@ async function loadIssuedTicket(req: Request, reference: string) {
   return { ...booking, ticket, payment };
 }
 
-async function createTicketHtml(booking: Awaited<ReturnType<typeof loadIssuedTicket>>): Promise<string> {
+async function createTicketHtml(booking) {
   const settings = await getAdminSettings();
   const rawToken = newOpaqueToken();
   await prisma.ticketVerificationToken.create({
@@ -1119,7 +1106,7 @@ app.put('/api/admin/bookings/:id/status', adminOnly, asyncRoute(async (req, res)
   const { status } = z.object({ status: z.nativeEnum(BookingStatus) }).parse(req.body);
   const existing = await prisma.booking.findUnique({ where: { id: req.params.id } });
   if (!existing) throw new HttpError(404, 'Booking was not found.');
-  const allowedTransitions: Record<BookingStatus, BookingStatus[]> = {
+  const allowedTransitions = {
     PENDING: [BookingStatus.UNDER_REVIEW, BookingStatus.CONFIRMED, BookingStatus.REJECTED, BookingStatus.CANCELLED],
     UNDER_REVIEW: [BookingStatus.CONFIRMED, BookingStatus.REJECTED, BookingStatus.CANCELLED],
     CONFIRMED: [BookingStatus.CANCELLATION_REQUESTED, BookingStatus.CANCELLED, BookingStatus.REFUND_PENDING],
@@ -1134,7 +1121,7 @@ app.put('/api/admin/bookings/:id/status', adminOnly, asyncRoute(async (req, res)
   }
   const updated = await prisma.$transaction(async (tx) => {
     const booking = await tx.booking.update({ where: { id: existing.id }, data: { status } });
-    let issuedTicket: { issuedAt: Date } | null = null;
+    let issuedTicket = null;
     if (status === BookingStatus.CONFIRMED) {
       const payment = await tx.paymentRecord.findUnique({ where: { bookingId: booking.id }, select: { status: true } });
       if (payment?.status === PaymentStatus.VERIFIED) {
@@ -1193,10 +1180,10 @@ app.get('/api/admin/passengers', adminOnly, asyncRoute(async (req, res) => {
   const { q } = z.object({ q: z.string().trim().max(100).optional() }).parse(req.query);
   const where = q ? {
     OR: [
-      { name: { contains: q, mode: 'insensitive' as const } },
-      { email: { contains: q, mode: 'insensitive' as const } },
+      { name: { contains: q, mode: 'insensitive' } },
+      { email: { contains: q, mode: 'insensitive' } },
       { phone: { contains: q } },
-      { booking: { is: { reference: { contains: q, mode: 'insensitive' as const } } } }
+      { booking: { is: { reference: { contains: q, mode: 'insensitive' } } } }
     ]
   } : {};
   const [passengers, total] = await Promise.all([
@@ -1237,7 +1224,7 @@ app.put('/api/admin/seats/:number', adminOnly, asyncRoute(async (req, res) => {
   const number = z.coerce.number().int().min(1).max(21).parse(req.params.number);
   const { enabled } = z.object({ enabled: z.boolean() }).parse(req.body);
   const trip = await getFirstTrip();
-  let seat: { number: number; enabled: boolean };
+  let seat;
   try {
     seat = await prisma.$transaction(async (tx) => {
       const current = await tx.seat.findUnique({ where: { tripId_number: { tripId: trip.id, number } } });
@@ -1314,7 +1301,7 @@ app.put('/api/admin/payments/:reference/status', adminOnly, asyncRoute(async (re
       include: { verifiedBy: { select: { name: true } } }
     });
     await audit(admin.userId, `PAYMENT_${status}`, 'Booking', booking.id, tx);
-    let issuedTicket: { issuedAt: Date } | null = null;
+    let issuedTicket = null;
     if (status === PaymentStatus.VERIFIED && booking.status === BookingStatus.CONFIRMED) {
       const currentTicket = await tx.ticket.findUnique({ where: { bookingId: booking.id }, select: { revokedAt: true } });
       if (!currentTicket || currentTicket.revokedAt) {
@@ -1427,10 +1414,10 @@ app.get('/api/admin/reports/export', adminOnly, asyncRoute(async (req, res) => {
   const { q } = z.object({ q: z.string().trim().max(100).optional() }).parse(req.query);
   const where = q ? {
     OR: [
-      { name: { contains: q, mode: 'insensitive' as const } },
-      { email: { contains: q, mode: 'insensitive' as const } },
+      { name: { contains: q, mode: 'insensitive' } },
+      { email: { contains: q, mode: 'insensitive' } },
       { phone: { contains: q } },
-      { booking: { is: { reference: { contains: q, mode: 'insensitive' as const } } } }
+      { booking: { is: { reference: { contains: q, mode: 'insensitive' } } } }
     ]
   } : {};
   const total = await prisma.bookingPassenger.count({ where });
@@ -1597,7 +1584,7 @@ app.put('/api/admin/settings', adminOnly, asyncRoute(async (req, res) => {
   }).strict().refine((value) => Object.keys(value).length > 0);
   const submitted = z.union([adminSettingsSchema, legacySchema]).parse(req.body);
   const previous = await getAdminSettings();
-  let updates: Partial<AdminSettings>;
+  let updates;
   if ('bookingAnnouncement' in submitted) {
     updates = {
       ...(submitted.whatsappPhone !== undefined ? { whatsappPhone: submitted.whatsappPhone } : {}),
@@ -1631,7 +1618,7 @@ app.put('/api/admin/settings', adminOnly, asyncRoute(async (req, res) => {
 }));
 
 app.use((_req, _res, next) => next(new HttpError(404, 'Endpoint not found.')));
-app.use((error: unknown, req: Request, res: Response, _next: NextFunction) => {
+app.use((error, req, res, _next) => {
   if (error instanceof z.ZodError) {
     res.status(400).json({ message: 'Please check the submitted information.', errors: error.issues.map((issue) => ({ field: issue.path.join('.'), message: issue.message })) });
     return;

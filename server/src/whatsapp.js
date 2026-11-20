@@ -1,6 +1,5 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import {
-  Prisma,
   WhatsAppNotificationEvent,
   WhatsAppNotificationStatus,
   WhatsAppRecipientType
@@ -12,26 +11,14 @@ const maxAttempts = 5;
 const leaseDurationMs = 5 * 60 * 1000;
 
 class CloudApiError extends Error {
-  constructor(
-    message: string,
-    public readonly retryable: boolean,
-    public readonly errorCode: string
-  ) {
+  constructor(message, retryable, errorCode) {
     super(message);
+    this.retryable = retryable;
+    this.errorCode = errorCode;
   }
 }
 
-export async function enqueueWhatsAppNotification(
-  tx: Prisma.TransactionClient,
-  input: {
-    bookingId: string;
-    recipientType: WhatsAppRecipientType;
-    recipientUserId?: string;
-    event: WhatsAppNotificationEvent;
-    eventValue?: string;
-    dedupeKey: string;
-  }
-): Promise<void> {
+export async function enqueueWhatsAppNotification(tx, input) {
   if (config.nodeEnv !== 'production' || !hasWhatsAppConfiguration) return;
   await tx.whatsAppNotification.create({
     data: {
@@ -45,7 +32,7 @@ export async function enqueueWhatsAppNotification(
   });
 }
 
-function eventLabel(event: WhatsAppNotificationEvent): string {
+function eventLabel(event) {
   switch (event) {
     case WhatsAppNotificationEvent.BOOKING_REQUESTED:
       return 'New booking request';
@@ -58,17 +45,11 @@ function eventLabel(event: WhatsAppNotificationEvent): string {
   }
 }
 
-function recordErrorCode(error: unknown): string {
+function recordErrorCode(error) {
   return error instanceof CloudApiError ? error.errorCode : 'network_error';
 }
 
-export async function sendApprovedTemplate(
-  notificationId: string,
-  to: string,
-  event: WhatsAppNotificationEvent,
-  reference: string,
-  value: string
-): Promise<string> {
+export async function sendApprovedTemplate(notificationId, to, event, reference, value) {
   const response = await fetch(
     `https://graph.facebook.com/${config.whatsappApiVersion}/${config.whatsappPhoneNumberId}/messages`,
     {
@@ -98,16 +79,13 @@ export async function sendApprovedTemplate(
       })
     }
   );
-  let payload: unknown;
+  let payload;
   try {
     payload = await response.json();
   } catch {
     throw new CloudApiError('WhatsApp returned an invalid response.', response.status === 429, `http_${response.status}`);
   }
-  const body = payload && typeof payload === 'object' ? payload as {
-    messages?: Array<{ id?: unknown }>;
-    error?: { code?: unknown };
-  } : {};
+  const body = payload && typeof payload === 'object' ? payload : {};
   if (!response.ok) {
     const rawProviderCode = typeof body.error?.code === 'number' || typeof body.error?.code === 'string'
       ? String(body.error.code)
@@ -123,7 +101,7 @@ export async function sendApprovedTemplate(
   return messageId;
 }
 
-export async function processWhatsAppQueueOnce(): Promise<boolean> {
+export async function processWhatsAppQueueOnce() {
   if (config.nodeEnv !== 'production' || !hasWhatsAppConfiguration) return false;
   const now = new Date();
   const notification = await prisma.whatsAppNotification.findFirst({
@@ -219,7 +197,7 @@ export async function processWhatsAppQueueOnce(): Promise<boolean> {
   return true;
 }
 
-function statusFromProvider(value: string): WhatsAppNotificationStatus | null {
+function statusFromProvider(value) {
   switch (value) {
     case 'sent': return WhatsAppNotificationStatus.SENT;
     case 'delivered': return WhatsAppNotificationStatus.DELIVERED;
@@ -229,7 +207,7 @@ function statusFromProvider(value: string): WhatsAppNotificationStatus | null {
   }
 }
 
-function allowedPreviousStatuses(status: WhatsAppNotificationStatus): WhatsAppNotificationStatus[] {
+function allowedPreviousStatuses(status) {
   switch (status) {
     case WhatsAppNotificationStatus.SENT:
       return [
@@ -267,7 +245,7 @@ function allowedPreviousStatuses(status: WhatsAppNotificationStatus): WhatsAppNo
   }
 }
 
-export function verifyWhatsAppWebhookSignature(rawBody: Buffer | undefined, signature: string | undefined): boolean {
+export function verifyWhatsAppWebhookSignature(rawBody, signature) {
   if (!rawBody || !signature || !config.whatsappAppSecret) return false;
   const expected = `sha256=${createHmac('sha256', config.whatsappAppSecret).update(rawBody).digest('hex')}`;
   const expectedBytes = Buffer.from(expected);
@@ -275,30 +253,30 @@ export function verifyWhatsAppWebhookSignature(rawBody: Buffer | undefined, sign
   return expectedBytes.length === suppliedBytes.length && timingSafeEqual(expectedBytes, suppliedBytes);
 }
 
-export function verifyWhatsAppWebhookChallenge(mode: string | undefined, token: string | undefined): boolean {
+export function verifyWhatsAppWebhookChallenge(mode, token) {
   if (mode !== 'subscribe' || !token || !config.whatsappVerifyToken) return false;
   const expected = Buffer.from(config.whatsappVerifyToken);
   const supplied = Buffer.from(token);
   return expected.length === supplied.length && timingSafeEqual(expected, supplied);
 }
 
-export async function processWhatsAppWebhook(body: unknown): Promise<void> {
+export async function processWhatsAppWebhook(body) {
   if (!body || typeof body !== 'object') return;
-  const entries = (body as { entry?: unknown }).entry;
+  const entries = body.entry;
   if (!Array.isArray(entries)) return;
   for (const entry of entries) {
     if (!entry || typeof entry !== 'object') continue;
-    const changes = (entry as { changes?: unknown }).changes;
+    const changes = entry.changes;
     if (!Array.isArray(changes)) continue;
     for (const change of changes) {
       if (!change || typeof change !== 'object') continue;
-      const value = (change as { value?: unknown }).value;
+      const value = change.value;
       if (!value || typeof value !== 'object') continue;
-      const statuses = (value as { statuses?: unknown }).statuses;
+      const statuses = value.statuses;
       if (!Array.isArray(statuses)) continue;
       for (const statusRecord of statuses) {
         if (!statusRecord || typeof statusRecord !== 'object') continue;
-        const statusData = statusRecord as { id?: unknown; status?: unknown; errors?: unknown; biz_opaque_callback_data?: unknown };
+        const statusData = statusRecord;
         if (typeof statusData.id !== 'string' || statusData.id.length > 150 || typeof statusData.status !== 'string') continue;
         const status = statusFromProvider(statusData.status);
         if (!status) continue;
@@ -339,14 +317,14 @@ export async function processWhatsAppWebhook(body: unknown): Promise<void> {
   }
 }
 
-export function startWhatsAppWorker(): () => Promise<void> {
+export function startWhatsAppWorker() {
   if (config.nodeEnv !== 'production' || !hasWhatsAppConfiguration) return async () => undefined;
-  let activeRun: Promise<void> | null = null;
+  let activeRun = null;
   const run = () => {
     if (activeRun) return;
     activeRun = processWhatsAppQueueOnce()
       .then(() => undefined)
-      .catch((error: unknown) => {
+      .catch((error) => {
         const name = error instanceof Error ? error.name : 'UnknownError';
         console.error('WhatsApp queue processing failed.', { name });
       })

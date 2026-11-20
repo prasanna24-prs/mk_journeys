@@ -3,36 +3,15 @@ import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { config } from './config.js';
 
-export interface TicketPassenger {
-  name: string;
-  seatNumber: number;
-}
-
-export interface TicketDocument {
-  reference: string;
-  ticketId: string;
-  companyName?: string;
-  websiteName?: string;
-  logoDataUrl?: string;
-  passengers: TicketPassenger[];
-  bookedAt: Date;
-  paymentStatus: string;
-  ticketFooter?: string;
-  supportContact?: string;
-  qrDataUrl: string;
-  verificationUrl: string;
-  downloadUrl: string;
-}
-
 /** Shared with the PDF generator so paper size always matches the layout. */
 export const TICKET_PAGE_WIDTH_MM = 80;
 const TICKET_BASE_HEIGHT_MM = 140; // one passenger
 const TICKET_PASSENGER_ROW_MM = 16; // must equal .passenger height in print CSS
 const TICKET_PASSENGER_ROW_PX = 58; // must match .passenger min-height + border on screen
 
-let defaultTicketLogo: Promise<string> | undefined;
+let defaultTicketLogo;
 
-export function getDefaultTicketLogoDataUrl(): Promise<string> {
+export function getDefaultTicketLogoDataUrl() {
   if (!defaultTicketLogo) {
     defaultTicketLogo = (async () => {
       const candidates = [
@@ -48,12 +27,12 @@ export function getDefaultTicketLogoDataUrl(): Promise<string> {
   return defaultTicketLogo;
 }
 
-export function getTicketPageHeightMm(passengerCount: number): number {
+export function getTicketPageHeightMm(passengerCount) {
   const extra = Math.max(0, passengerCount - 1);
   return TICKET_BASE_HEIGHT_MM + extra * TICKET_PASSENGER_ROW_MM;
 }
 
-export function formatTicketDateTime(date: Date): string {
+export function formatTicketDateTime(date) {
   return new Intl.DateTimeFormat('en-IN', {
     timeZone: config.timeZone,
     day: '2-digit',
@@ -66,7 +45,7 @@ export function formatTicketDateTime(date: Date): string {
   }).format(date);
 }
 
-function escapeHtml(value: string): string {
+function escapeHtml(value) {
   return value.replace(/[&<>"']/g, (char) => ({
     '&': '&amp;',
     '<': '&lt;',
@@ -76,7 +55,7 @@ function escapeHtml(value: string): string {
   })[char] || char);
 }
 
-export function renderTicketHtml(ticket: TicketDocument): string {
+export function renderTicketHtml(ticket) {
   const passengerRows = ticket.passengers.map((passenger) =>
     `<div class="passenger"><div><small>Name:</small><strong>${escapeHtml(passenger.name)}</strong></div><div><small>Booked Seat:</small><strong>Seat ${passenger.seatNumber}</strong></div></div>`
   ).join('');

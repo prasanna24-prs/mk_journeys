@@ -1,7 +1,7 @@
 import argon2 from 'argon2';
 import { prisma } from './db.js';
 
-export async function seedInitialRecords(): Promise<void> {
+export async function seedInitialRecords() {
   const trip = await prisma.trip.findFirst({ orderBy: { createdAt: 'asc' } });
   const activeTrip = trip ?? await prisma.trip.create({ data: { name: 'MK JOURNEYS Strangers Trip', capacity: 21 } });
 

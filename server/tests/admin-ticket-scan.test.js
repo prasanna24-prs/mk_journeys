@@ -22,7 +22,7 @@ databaseDescribe('administrator ticket scanning (mk_journeys_test only)', () => 
   const customerSessionToken = newOpaqueToken();
   const otherCustomerSessionToken = newOpaqueToken();
   const reference = bookingReference();
-  const scannerSeatNumbers = [1, 2] as const;
+  const scannerSeatNumbers = [1, 2];
   const customerSeatNumber = 3;
   const origin = config.webOrigins[0] || 'http://localhost:5173';
   let adminId = '';
@@ -32,7 +32,7 @@ databaseDescribe('administrator ticket scanning (mk_journeys_test only)', () => 
   let bookingId = '';
   let customerBookingId = '';
   let customerBookingReference = '';
-  let originalSettings: Array<{ key: string; value: string }> = [];
+  let originalSettings = [];
 
   beforeAll(async () => {
     await prisma.$connect();
@@ -166,14 +166,14 @@ databaseDescribe('administrator ticket scanning (mk_journeys_test only)', () => 
     await prisma.$disconnect();
   });
 
-  const scan = (cookieToken: string, value: Record<string, string>) =>
+  const scan = (cookieToken, value) =>
     request(app)
       .post('/api/admin/tickets/verify')
       .set('Origin', origin)
       .set('Cookie', `${config.cookieName}=${cookieToken}`)
       .send(value);
 
-  const bookingPayload = (idempotencyKey: string) => ({
+  const bookingPayload = (idempotencyKey) => ({
     seats: [customerSeatNumber],
     idempotencyKey,
     passengers: [{
@@ -257,7 +257,7 @@ databaseDescribe('administrator ticket scanning (mk_journeys_test only)', () => 
       .get('/api/admin/bookings?page=1&pageSize=50')
       .set('Cookie', adminCookie);
     expect(adminBookings.status).toBe(200);
-    expect(adminBookings.body.bookings.some((booking: { id: string }) => booking.id === customerBookingId)).toBe(true);
+    expect(adminBookings.body.bookings.some((booking) => booking.id === customerBookingId)).toBe(true);
     expect(adminBookings.body).toMatchObject({ page: 1, pageSize: 50 });
   });
 
@@ -301,7 +301,7 @@ databaseDescribe('administrator ticket scanning (mk_journeys_test only)', () => 
       request(app).get(`/api/tickets/${encodeURIComponent(reference)}/download`).set('Cookie', otherCustomerCookie)
     ]);
     expect(ownBookings.status).toBe(200);
-    expect(ownBookings.body.bookings.some((booking: { reference: string }) => booking.reference === reference)).toBe(true);
+    expect(ownBookings.body.bookings.some((booking) => booking.reference === reference)).toBe(true);
     expect(otherBookings.status).toBe(200);
     expect(otherBookings.body.bookings).toHaveLength(0);
     expect(foreignBooking.status).toBe(404);
@@ -332,7 +332,7 @@ databaseDescribe('administrator ticket scanning (mk_journeys_test only)', () => 
       .set('Cookie', adminCookie);
     expect(payments.status).toBe(200);
     const pendingPayment = payments.body.payments.find(
-      (payment: { bookingReference: string }) => payment.bookingReference === customerBookingReference
+      (payment) => payment.bookingReference === customerBookingReference
     );
     expect(pendingPayment.allowedTransitions).toEqual(['INSTRUCTIONS_SENT', 'REPORTED']);
 
@@ -373,7 +373,7 @@ databaseDescribe('administrator ticket scanning (mk_journeys_test only)', () => 
     expect(response.status).toBe(200);
     expect(response.body.result).toBe('VALID');
     expect(response.body.booking.passengers).toHaveLength(2);
-    expect(response.body.booking.passengers.map((passenger: { seatNumber: number }) => passenger.seatNumber)).toEqual([1, 2]);
+    expect(response.body.booking.passengers.map((passenger) => passenger.seatNumber)).toEqual([1, 2]);
     expect(response.body.booking.passengers[0]).toMatchObject({
       fullName: 'Scanner Passenger 1',
       email: 'passenger-1@example.test',
@@ -387,7 +387,7 @@ databaseDescribe('administrator ticket scanning (mk_journeys_test only)', () => 
   it('keeps the public verification response limited and supports manual booking-reference lookup', async () => {
     const publicResponse = await request(app).get(`/api/tickets/verify/${encodeURIComponent(rawToken)}`);
     expect(publicResponse.status).toBe(200);
-    const publicPassenger = publicResponse.body.passengers.find((passenger: { name: string }) => passenger.name === 'Scanner Passenger 1');
+    const publicPassenger = publicResponse.body.passengers.find((passenger) => passenger.name === 'Scanner Passenger 1');
     expect(publicPassenger).toEqual({ name: 'Scanner Passenger 1', seatNumber: 1 });
     expect(publicPassenger).not.toHaveProperty('email');
     expect(publicPassenger).not.toHaveProperty('address');

@@ -1,27 +1,25 @@
 import 'dotenv/config';
 
-type Environment = NodeJS.ProcessEnv;
-
 export class ConfigurationError extends Error {
-  constructor(message: string) {
+  constructor(message) {
     super(message);
     this.name = 'ConfigurationError';
   }
 }
 
-function invalidConfiguration(message: string): never {
+function invalidConfiguration(message) {
   throw new ConfigurationError(message);
 }
 
-function readBoolean(value: string | undefined, name: string, fallback: boolean): boolean {
+function readBoolean(value, name, fallback) {
   if (value === undefined || value === '') return fallback;
   if (value === 'true') return true;
   if (value === 'false') return false;
   invalidConfiguration(`${name} must be either true or false.`);
 }
 
-function parseOrigin(value: string, name: string, requireHttps: boolean): string {
-  let url: URL;
+function parseOrigin(value, name, requireHttps) {
+  let url;
   try {
     url = new URL(value);
   } catch {
@@ -41,7 +39,7 @@ function parseOrigin(value: string, name: string, requireHttps: boolean): string
   return url.origin;
 }
 
-export function parseConfig(env: Environment = process.env) {
+export function parseConfig(env = process.env) {
   const nodeEnv = env.NODE_ENV || 'development';
   const isProduction = nodeEnv === 'production';
   const webOriginValues = (env.WEB_ORIGIN || (isProduction ? '' : 'http://localhost:5173'))
@@ -97,7 +95,7 @@ export function parseConfig(env: Environment = process.env) {
   const databaseUrl = env.DATABASE_URL || '';
   if (isProduction) {
     if (!databaseUrl) invalidConfiguration('DATABASE_URL must be configured in production.');
-    let parsedDatabaseUrl: URL;
+    let parsedDatabaseUrl;
     try {
       parsedDatabaseUrl = new URL(databaseUrl);
     } catch {
@@ -194,7 +192,7 @@ export function parseConfig(env: Environment = process.env) {
     cookieName,
     sessionTtlHours,
     secureCookies: sessionSecure,
-    cookieSameSite: cookieSameSite as 'lax' | 'strict' | 'none',
+    cookieSameSite,
     cookieDomain,
     adminPhone: env.ADMIN_PHONE || '',
     smtpHost,

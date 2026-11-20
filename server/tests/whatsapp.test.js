@@ -14,7 +14,7 @@ const accessToken = 'test-access-token-only';
 const appSecret = 'test-app-secret-only';
 const verifyToken = 'test-webhook-verification-token-placeholder-012345';
 
-function configureMockWhatsAppEnvironment(): void {
+function configureMockWhatsAppEnvironment() {
   vi.stubEnv('NODE_ENV', 'test');
   vi.stubEnv('WHATSAPP_ENABLED', 'true');
   vi.stubEnv('WHATSAPP_ACCESS_TOKEN', accessToken);
@@ -65,7 +65,7 @@ describe('official WhatsApp Cloud API integration', () => {
         body: expect.stringContaining('"name":"mk_booking_update"')
       })
     );
-    const requestBody = JSON.parse(fetchMock.mock.calls[0][1].body as string) as Record<string, unknown>;
+    const requestBody = JSON.parse(fetchMock.mock.calls[0][1].body);
     expect(requestBody.type).toBe('template');
     expect(requestBody.biz_opaque_callback_data).toBe('outbox-id');
   });

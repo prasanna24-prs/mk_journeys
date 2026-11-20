@@ -5,7 +5,7 @@ import { prisma } from './db.js';
 import { seedInitialRecords } from './seed.js';
 import { startWhatsAppWorker } from './whatsapp.js';
 
-async function verifyProductionBootstrap(): Promise<void> {
+async function verifyProductionBootstrap() {
   const [trip, administratorCount] = await Promise.all([
     prisma.trip.findFirst({
       orderBy: { createdAt: 'asc' },
@@ -24,7 +24,7 @@ async function verifyProductionBootstrap(): Promise<void> {
   }
 }
 
-async function start(): Promise<void> {
+async function start() {
   await prisma.$connect();
   if (config.nodeEnv === 'production') {
     await verifyProductionBootstrap();
@@ -34,8 +34,8 @@ async function start(): Promise<void> {
 
   const server = createServer(app);
   let shuttingDown = false;
-  let stopWhatsAppWorker: () => Promise<void> = async () => undefined;
-  const shutdown = (signal: string): void => {
+  let stopWhatsAppWorker = async () => undefined;
+  const shutdown = (signal) => {
     if (shuttingDown) return;
     shuttingDown = true;
     console.info(`${signal} received; closing API server.`);
@@ -56,7 +56,7 @@ async function start(): Promise<void> {
       void (async () => {
         await stopWhatsAppWorker();
         await prisma.$disconnect();
-      })().catch((disconnectError: unknown) => {
+      })().catch((disconnectError) => {
         const name = disconnectError instanceof Error ? disconnectError.name : 'UnknownError';
         console.error('API shutdown cleanup failed.', { name });
         process.exitCode = 1;
@@ -64,8 +64,8 @@ async function start(): Promise<void> {
     });
   };
 
-  await new Promise<void>((resolve, reject) => {
-    const onError = (error: Error) => {
+  await new Promise((resolve, reject) => {
+    const onError = (error) => {
       server.off('listening', onListening);
       reject(error);
     };
@@ -78,7 +78,7 @@ async function start(): Promise<void> {
     server.listen(config.port);
   });
 
-  server.on('error', (error: NodeJS.ErrnoException) => {
+  server.on('error', (error) => {
     const code = error.code && /^[A-Z0-9_]{1,32}$/.test(error.code) ? error.code : undefined;
     console.error('API server error.', { name: error.name, ...(code ? { code } : {}) });
     if (!shuttingDown) shutdown('SERVER_ERROR');
@@ -89,7 +89,7 @@ async function start(): Promise<void> {
   console.info(`MK JOURNEYS API listening on port ${config.port}`);
 }
 
-void start().catch(async (error: unknown) => {
+void start().catch(async (error) => {
   const name = error instanceof Error ? error.name : 'UnknownError';
   const rawCode = error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
     ? error.code

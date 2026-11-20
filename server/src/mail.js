@@ -1,4 +1,4 @@
-import nodemailer, { SendMailOptions } from 'nodemailer';
+import nodemailer from 'nodemailer';
 import { config, hasMailConfiguration } from './config.js';
 
 function transporter() {
@@ -15,7 +15,7 @@ function transporter() {
   });
 }
 
-function escapeHtml(value: string): string {
+function escapeHtml(value) {
   return value.replace(/[&<>"']/g, (character) => ({
     '&': '&amp;',
     '<': '&lt;',
@@ -25,7 +25,7 @@ function escapeHtml(value: string): string {
   })[character] || character);
 }
 
-function brandedTemplate(title: string, intro: string, buttonLabel: string, href: string, expiry: string): string {
+function brandedTemplate(title, intro, buttonLabel, href, expiry) {
   const safeHref = escapeHtml(href);
   return `<!doctype html>
 <html lang="en">
@@ -47,7 +47,7 @@ function brandedTemplate(title: string, intro: string, buttonLabel: string, href
 </html>`;
 }
 
-async function deliver(options: SendMailOptions, purpose: string): Promise<void> {
+async function deliver(options, purpose) {
   try {
     await transporter().sendMail(options);
   } catch (error) {
@@ -60,7 +60,7 @@ async function deliver(options: SendMailOptions, purpose: string): Promise<void>
   }
 }
 
-export async function sendVerificationEmail(to: string, token: string): Promise<void> {
+export async function sendVerificationEmail(to, token) {
   const link = new URL('/verify-email', config.publicAppUrl);
   link.searchParams.set('token', token);
   const url = link.toString();
@@ -73,7 +73,7 @@ export async function sendVerificationEmail(to: string, token: string): Promise<
   }, 'verification');
 }
 
-export async function sendPasswordResetEmail(to: string, token: string): Promise<void> {
+export async function sendPasswordResetEmail(to, token) {
   const link = new URL('/reset-password', config.publicAppUrl);
   link.searchParams.set('token', token);
   const url = link.toString();

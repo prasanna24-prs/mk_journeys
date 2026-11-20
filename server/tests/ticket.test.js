@@ -84,7 +84,7 @@ describe('dynamic ticket rendering', () => {
         { timeout: 10_000 }
       );
       const logo = await page.evaluate(() => {
-        const image = document.querySelector<HTMLImageElement>('.logo img');
+        const image = document.querySelector('.logo img');
         if (!image) return null;
         const bounds = image.getBoundingClientRect();
         return { width: bounds.width, height: bounds.height, naturalWidth: image.naturalWidth, naturalHeight: image.naturalHeight };
