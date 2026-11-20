@@ -1,0 +1,11 @@
+node_modules/
+dist/
+server/node_modules/
+server/dist/
+.env
+.env.*
+!.env.example
+server/.env
+server/.env.*
+!server/.env.example
+*.log

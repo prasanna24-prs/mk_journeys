@@ -1,0 +1,303 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+model SeatReservation {
+  id        String   @id @default(uuid()) @db.Uuid
+  tripId    String   @db.Uuid
+  seatId    String   @db.Uuid
+  bookingId String   @db.Uuid
+  createdAt DateTime @default(now())
+  trip      Trip     @relation(fields: [tripId], references: [id], onDelete: Cascade)
+  seat      Seat     @relation(fields: [seatId], references: [id], onDelete: Restrict)
+  booking   Booking  @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+
+  @@unique([tripId, seatId])
+  @@unique([bookingId, seatId])
+  @@index([bookingId])
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum UserRole {
+  CUSTOMER
+  ADMIN
+}
+
+enum BookingStatus {
+  PENDING
+  UNDER_REVIEW
+  CONFIRMED
+  REJECTED
+  CANCELLATION_REQUESTED
+  CANCELLED
+  REFUND_PENDING
+  REFUNDED
+}
+
+enum PaymentStatus {
+  PENDING
+  INSTRUCTIONS_SENT
+  REPORTED
+  VERIFIED
+  REFUND_PENDING
+  REFUNDED
+}
+
+enum WhatsAppRecipientType {
+  ADMIN
+  CUSTOMER
+}
+
+enum WhatsAppNotificationEvent {
+  BOOKING_REQUESTED
+  BOOKING_STATUS
+  PAYMENT_STATUS
+  TICKET_ISSUED
+}
+
+enum WhatsAppNotificationStatus {
+  QUEUED
+  SENDING
+  SENT
+  DELIVERED
+  READ
+  RETRY
+  FAILED
+}
+
+model User {
+  id                 String                  @id @default(uuid()) @db.Uuid
+  name               String                  @db.VarChar(100)
+  email              String                  @unique @db.VarChar(254)
+  phone              String                  @db.VarChar(20)
+  passwordHash       String                  @db.VarChar(255)
+  role               UserRole                @default(CUSTOMER)
+  emailVerified      Boolean                 @default(false)
+  createdAt          DateTime                @default(now())
+  updatedAt          DateTime                @updatedAt
+  sessions           Session[]
+  passengerProfiles  PassengerProfile[]
+  bookings           Booking[]
+  seatLocks          SeatLock[]
+  adminActivities    AdminActivityLog[]      @relation("ActivityActor")
+  verifiedPayments   PaymentRecord[]         @relation("PaymentVerifier")
+  passwordResetTokens PasswordResetToken[]
+  whatsappNotifications WhatsAppNotification[]
+}
+
+model Session {
+  id        String   @id @default(uuid()) @db.Uuid
+  tokenHash String   @unique @db.VarChar(64)
+  userId    String   @db.Uuid
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, expiresAt])
+}
+
+model PassengerProfile {
+  id             String   @id @default(uuid()) @db.Uuid
+  userId         String   @db.Uuid
+  name           String   @db.VarChar(100)
+  email          String   @db.VarChar(254)
+  phone          String   @db.VarChar(20)
+  address        String   @db.VarChar(500)
+  emergencyName  String   @db.VarChar(100)
+  emergencyPhone String   @db.VarChar(20)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, updatedAt])
+}
+
+model Trip {
+  id              String     @id @default(uuid()) @db.Uuid
+  name            String     @default("MK JOURNEYS Strangers Trip") @db.VarChar(120)
+  bookingOpen     Boolean    @default(true)
+  capacity        Int        @default(21)
+  announcement    String?    @db.VarChar(500)
+  tripDate        DateTime?
+  createdAt       DateTime   @default(now())
+  updatedAt       DateTime   @updatedAt
+  seats           Seat[]
+  bookings        Booking[]
+  seatLocks       SeatLock[]
+  assignments     SeatReservation[]
+}
+
+model Seat {
+  id          String   @id @default(uuid()) @db.Uuid
+  tripId      String   @db.Uuid
+  number      Int
+  enabled     Boolean  @default(true)
+  trip        Trip     @relation(fields: [tripId], references: [id], onDelete: Cascade)
+  passengers  BookingPassenger[]
+  locks       SeatLock[]
+  assignments SeatReservation[]
+
+  @@unique([tripId, number])
+  @@index([tripId])
+}
+
+model SeatLock {
+  id        String   @id @default(uuid()) @db.Uuid
+  tripId    String   @db.Uuid
+  seatId    String   @db.Uuid
+  userId    String   @db.Uuid
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+  trip      Trip     @relation(fields: [tripId], references: [id], onDelete: Cascade)
+  seat      Seat     @relation(fields: [seatId], references: [id], onDelete: Cascade)
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([tripId, seatId])
+  @@index([expiresAt])
+  @@index([userId, tripId])
+}
+
+model Booking {
+  id             String             @id @default(uuid()) @db.Uuid
+  reference      String             @unique @db.VarChar(20)
+  userId         String             @db.Uuid
+  tripId         String             @db.Uuid
+  status         BookingStatus      @default(PENDING)
+  idempotencyKey String             @db.VarChar(100)
+  whatsappConsentAt DateTime?
+  createdAt      DateTime           @default(now())
+  updatedAt      DateTime           @updatedAt
+  user           User               @relation(fields: [userId], references: [id], onDelete: Restrict)
+  trip           Trip               @relation(fields: [tripId], references: [id], onDelete: Restrict)
+  passengers     BookingPassenger[]
+  assignments    SeatReservation[]
+  ticket         Ticket?
+  payment        PaymentRecord?
+  whatsappNotifications WhatsAppNotification[]
+
+  @@unique([userId, idempotencyKey])
+  @@index([tripId, status, createdAt])
+  @@index([userId, createdAt])
+}
+
+model BookingPassenger {
+  id             String   @id @default(uuid()) @db.Uuid
+  bookingId      String   @db.Uuid
+  seatId         String   @db.Uuid
+  name           String   @db.VarChar(100)
+  email          String   @db.VarChar(254)
+  phone          String   @db.VarChar(20)
+  address        String   @db.VarChar(500)
+  emergencyName  String   @db.VarChar(100)
+  emergencyPhone String   @db.VarChar(20)
+  aadhaarEncrypted String? @db.VarChar(128)
+  booking        Booking  @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  seat           Seat     @relation(fields: [seatId], references: [id], onDelete: Restrict)
+
+  @@unique([bookingId, seatId])
+  @@index([seatId])
+}
+
+model Ticket {
+  id         String   @id @default(uuid()) @db.Uuid
+  bookingId  String   @unique @db.Uuid
+  issuedAt   DateTime @default(now())
+  revokedAt  DateTime?
+  booking    Booking  @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  tokens     TicketVerificationToken[]
+}
+
+model TicketVerificationToken {
+  id        String   @id @default(uuid()) @db.Uuid
+  ticketId  String   @db.Uuid
+  tokenHash String   @unique @db.VarChar(64)
+  expiresAt DateTime?
+  createdAt DateTime @default(now())
+  ticket    Ticket   @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+
+  @@index([ticketId, expiresAt])
+}
+
+model PaymentRecord {
+  id             String        @id @default(uuid()) @db.Uuid
+  bookingId      String        @unique @db.Uuid
+  status         PaymentStatus @default(PENDING)
+  instructionsAt DateTime?
+  reportedAt     DateTime?
+  verifiedAt     DateTime?
+  refundedAt     DateTime?
+  verifiedById   String?       @db.Uuid
+  note           String?       @db.VarChar(500)
+  booking        Booking       @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  verifiedBy     User?         @relation("PaymentVerifier", fields: [verifiedById], references: [id], onDelete: SetNull)
+}
+
+model AdminActivityLog {
+  id         String   @id @default(uuid()) @db.Uuid
+  actorId    String   @db.Uuid
+  action     String   @db.VarChar(80)
+  recordType String   @db.VarChar(60)
+  recordId   String   @db.VarChar(100)
+  createdAt  DateTime @default(now())
+  actor      User     @relation("ActivityActor", fields: [actorId], references: [id], onDelete: Restrict)
+
+  @@index([createdAt])
+  @@index([recordType, recordId])
+}
+
+model EmailVerificationToken {
+  id        String   @id @default(uuid()) @db.Uuid
+  email     String   @db.VarChar(254)
+  tokenHash String   @unique @db.VarChar(64)
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  @@index([email, expiresAt])
+}
+
+model PasswordResetToken {
+  id        String   @id @default(uuid()) @db.Uuid
+  userId    String   @db.Uuid
+  tokenHash String   @unique @db.VarChar(64)
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, expiresAt])
+}
+
+model AppSetting {
+  key       String   @id @db.VarChar(100)
+  value     String   @db.Text
+  updatedAt DateTime @updatedAt
+}
+
+model WhatsAppNotification {
+  id                 String                       @id @default(uuid()) @db.Uuid
+  bookingId          String?                      @db.Uuid
+  recipientType      WhatsAppRecipientType
+  event              WhatsAppNotificationEvent
+  eventValue         String?                      @db.VarChar(40)
+  status             WhatsAppNotificationStatus  @default(QUEUED)
+  dedupeKey          String                       @unique @db.VarChar(200)
+  providerMessageId  String?                      @unique @db.VarChar(150)
+  attempts           Int                          @default(0)
+  nextAttemptAt      DateTime                     @default(now())
+  sentAt             DateTime?
+  deliveredAt        DateTime?
+  readAt             DateTime?
+  failedAt           DateTime?
+  lastErrorCode      String?                      @db.VarChar(64)
+  createdAt          DateTime                     @default(now())
+  updatedAt          DateTime                     @updatedAt
+  booking            Booking?                     @relation(fields: [bookingId], references: [id], onDelete: SetNull)
+  recipient          User?                        @relation(fields: [recipientUserId], references: [id], onDelete: SetNull)
+  recipientUserId    String?                      @db.Uuid
+
+  @@index([status, nextAttemptAt])
+  @@index([bookingId, createdAt])
+}
