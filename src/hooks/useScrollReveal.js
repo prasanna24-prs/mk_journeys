@@ -1,67 +1,45 @@
 import { useEffect, useRef } from 'react';
-import { prefersReducedMotion, scrollTriggerDefaults } from '../utils/animations';
+import { observeScrollReveal, prefersReducedMotion } from '../utils/animations';
 
 /**
- * useScrollReveal — Fade-up scroll reveal for a single element.
+ * useScrollReveal — High-performance fade-up scroll reveal using a shared IntersectionObserver.
+ * Replaces continuous scroll-event polling with GPU-friendly CSS transitions.
  *
- * @param {object} options
+ * @param {object} [options]
  * @param {number} [options.delay=0]       - Animation delay in seconds
  * @param {number} [options.duration=0.55] - Animation duration in seconds
- * @param {number} [options.y=28]          - Starting Y offset in px
- * @param {string} [options.ease='power3.out']
- * @param {string} [options.start='top 88%']
+ * @param {number} [options.y=24]          - Starting Y offset in px
+ * @param {string} [options.ease]          - CSS transition easing
  * @returns {React.RefObject}
  */
 export function useScrollReveal({
   delay = 0,
   duration = 0.55,
-  y = 28,
-  ease = 'power3.out',
-  start = scrollTriggerDefaults.start,
+  y = 24,
+  ease = 'cubic-bezier(0.2, 0.72, 0.24, 1)',
 } = {}) {
   const ref = useRef(null);
 
   useEffect(() => {
-    if (prefersReducedMotion()) return;
+    const el = ref.current;
+    if (!el) return;
 
-    let gsap, ScrollTrigger, ctx, st;
-
-    async function init() {
-      try {
-        const gsapModule = await import('gsap');
-        const stModule = await import('gsap/ScrollTrigger');
-        gsap = gsapModule.gsap;
-        ScrollTrigger = stModule.ScrollTrigger;
-        gsap.registerPlugin(ScrollTrigger);
-
-        if (!ref.current) return;
-
-        ctx = gsap.context(() => {
-          gsap.from(ref.current, {
-            opacity: 0,
-            y,
-            duration,
-            ease,
-            delay,
-            clearProps: 'transform,opacity',
-            scrollTrigger: {
-              trigger: ref.current,
-              start,
-              toggleActions: scrollTriggerDefaults.toggleActions,
-            },
-          });
-        });
-      } catch {
-        // Animation failure is non-fatal — content remains visible
-      }
+    if (prefersReducedMotion()) {
+      el.classList.add('is-revealed');
+      return;
     }
 
-    init();
+    // Configure CSS variables on the element
+    el.style.setProperty('--reveal-duration', `${duration}s`);
+    el.style.setProperty('--reveal-delay', `${delay}s`);
+    el.style.setProperty('--reveal-y', `${y}px`);
+    el.style.setProperty('--reveal-ease', ease);
+    el.classList.add('scroll-reveal');
 
-    return () => {
-      ctx?.revert();
-    };
-  }, [delay, duration, ease, start, y]);
+    return observeScrollReveal(el, () => {
+      el.classList.add('is-revealed');
+    });
+  }, [delay, duration, ease, y]);
 
   return ref;
 }

@@ -20,7 +20,7 @@
   }
   to {
     opacity: 1;
-    transform: translateY(0);
+    transform: none;
   }
 }
 
@@ -52,8 +52,37 @@
   }
 }
 
-/* ── Scroll Reveal Initial States ──────────────────────────────────────── */
-/* GSAP sets these at animation time; these classes can be used as fallbacks */
+/* ── High-Performance Scroll Reveal System ────────────────────────────── */
+
+.scroll-reveal {
+  opacity: 0;
+  transform: translateY(var(--reveal-y, 24px));
+  transition: opacity var(--reveal-duration, 0.55s) var(--reveal-ease, cubic-bezier(0.2, 0.72, 0.24, 1)) var(--reveal-delay, 0s),
+              transform var(--reveal-duration, 0.55s) var(--reveal-ease, cubic-bezier(0.2, 0.72, 0.24, 1)) var(--reveal-delay, 0s);
+  will-change: opacity, transform;
+}
+
+.scroll-reveal.is-revealed {
+  opacity: 1;
+  transform: none;
+  will-change: auto;
+}
+
+/* Stagger grid items */
+.stagger-item {
+  opacity: 0;
+  transform: translateY(var(--stagger-y, 22px));
+  transition: opacity var(--stagger-duration, 0.55s) var(--stagger-ease, cubic-bezier(0.2, 0.72, 0.24, 1)) var(--stagger-delay, 0s),
+              transform var(--stagger-duration, 0.55s) var(--stagger-ease, cubic-bezier(0.2, 0.72, 0.24, 1)) var(--stagger-delay, 0s);
+  will-change: opacity, transform;
+}
+
+.stagger-container.is-revealed .stagger-item,
+.stagger-item.is-revealed {
+  opacity: 1;
+  transform: none;
+  will-change: auto;
+}
 
 .reveal-hidden {
   opacity: 0;
@@ -215,11 +244,20 @@
 
 .eyebrow-dot {
   animation: dot-pulse 2.4s ease-in-out infinite;
+  will-change: opacity, transform;
 }
 
 @keyframes dot-pulse {
-  0%, 100% { box-shadow: 0 0 8px var(--mk-orange); opacity: 1; }
-  50%       { box-shadow: 0 0 18px var(--mk-orange), 0 0 36px rgba(244, 140, 6, 0.4); opacity: 0.8; }
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+    box-shadow: 0 0 10px var(--mk-orange);
+  }
+  50% {
+    opacity: 0.75;
+    transform: scale(1.25);
+    box-shadow: 0 0 16px var(--mk-orange);
+  }
 }
 
 /* ── Logo admin access chip ─────────────────────────────────────────────── */

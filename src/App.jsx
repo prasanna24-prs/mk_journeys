@@ -4,12 +4,25 @@ import { useStaggerReveal } from './hooks/useStaggerReveal';
 import {
   ArrowDown, ArrowRight, ArrowUpRight, BadgeCheck, BusFront, Eye, EyeOff,
   Building2, CalendarDays, Check, ChevronRight, CircleHelp, Compass,
-  CreditCard, HeartHandshake, LockKeyhole, LogOut, Menu,
+  CreditCard, ExternalLink, HeartHandshake, LockKeyhole, LogOut, Mail, MapPin, Menu, Phone,
   Settings, ShieldCheck, Sparkles, Ticket, TicketCheck, UserRound, Users, X
 } from 'lucide-react';
 import { SeatSelectionPage } from './components/SeatSelectionPage';
 import { IntroLoader } from './components/IntroLoader';
-import { apiUrl } from './services/api';
+import { apiUrl, getAuthHeaders, getCustomerAuthHeaders } from './services/api';
+import {
+  auth as firebaseAuth,
+  signInWithGoogle,
+  signInWithEmail,
+  registerWithEmail,
+  sendEmailVerificationLink,
+  sendPasswordReset,
+  reloadCurrentUser,
+  logOutFirebase,
+  checkRedirectResult,
+  mapFirebaseError
+} from './services/firebase';
+import { onAuthStateChanged } from 'firebase/auth';
 import './styles/SeatSelection.css';
 import './styles/Site.css';
 
@@ -41,10 +54,11 @@ class ApiError extends Error {
 }
 
 async function api(url, init) {
+  const authHeaders = await getAuthHeaders();
   const response = await fetch(apiUrl(url), {
     ...init,
     credentials: 'include',
-    headers: { 'Content-Type': 'application/json', ...init?.headers }
+    headers: { 'Content-Type': 'application/json', ...authHeaders, ...init?.headers }
   });
   if (response.status === 204) return undefined;
   const contentType = response.headers.get('content-type') || '';
@@ -313,9 +327,7 @@ function HomePage({ onNavigate }) {
               <button type="button" className="button" onClick={() => onNavigate('/seats')}>Find your seat <ArrowRight size={18} /></button>
               <a className="text-link" href="#experience">Discover the experience <ArrowDown size={16} /></a>
             </div>
-            <div className="hero-proof"><span className="proof-icon"><HeartHandshake size={18} /></span><span>Come as strangers.<br /><strong>Leave with stories.</strong></span></div>
           </div>
-          <div className="hero-caption"><span>THE JOURNEY IS BETTER TOGETHER</span><span>MK — STRANGERS TRIP</span></div>
         </section>
 
         <section className="intro-section content-wrap" id="experience" ref={introRef}>
@@ -332,7 +344,7 @@ function HomePage({ onNavigate }) {
 
         <section className="values-section">
           <div className="content-wrap">
-            <div className="values-heading"><div><div className="section-kicker">THE MK JOURNEYS WAY</div><h2>Good company.<br /><span>Every step of the way.</span></h2></div>
+            <div className="values-heading"><div><div className="section-kicker">THE MK JOURNEYS WAY</div><h2>OUR SEVICES.<br /><span>Make your travel Smooth.</span></h2></div>
               <p>We take care of the details so you can be present for the moments that matter.</p></div>
             <div className="value-grid" ref={valueGridRef}>
               <article className="value-card"><span className="value-icon"><Users /></span><small>01 — CONNECTION</small><h3>Group travel, naturally</h3><p>Share the journey with an open, welcoming group of fellow travellers.</p></article>
@@ -367,12 +379,154 @@ function HomePage({ onNavigate }) {
   );
 }
 
+function WhatsAppIcon({ size = 16, className = "" }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" className={className} aria-hidden="true">
+      <path d="M17.472 14.382c-.297-.149-1.758-.867-2.03-.967-.273-.099-.471-.148-.67.15-.197.297-.767.966-.94 1.164-.173.199-.347.223-.644.075-.297-.15-1.255-.463-2.39-1.475-.883-.788-1.48-1.761-1.653-2.059-.173-.297-.018-.458.13-.606.134-.133.298-.347.446-.52.149-.174.198-.298.298-.497.099-.198.05-.371-.025-.52-.075-.149-.669-1.612-.916-2.207-.242-.579-.487-.5-.669-.51l-.57-.01c-.198 0-.52.074-.792.372s-1.04 1.016-1.04 2.479 1.065 2.876 1.213 3.074c.149.198 2.096 3.2 5.077 4.487.709.306 1.262.489 1.694.625.712.227 1.36.195 1.871.118.571-.085 1.758-.719 2.006-1.413.248-.694.248-1.289.173-1.413-.074-.124-.272-.198-.57-.347m-5.421 7.403h-.004a9.87 9.87 0 01-5.031-1.378l-.361-.214-3.741.982.998-3.648-.235-.374a9.86 9.86 0 01-1.51-5.26c.001-5.45 4.436-9.884 9.888-9.884 2.64 0 5.122 1.03 6.988 2.898a9.825 9.825 0 012.893 6.994c-.003 5.45-4.437 9.884-9.885 9.884m8.413-18.297A11.815 11.815 0 0012.05 0C5.495 0 .16 5.335.157 11.892c0 2.096.547 4.142 1.588 5.945L.057 24l6.305-1.654a11.882 11.882 0 005.683 1.448h.005c6.554 0 11.89-5.335 11.893-11.893a11.821 11.821 0 00-3.48-8.413Z" />
+    </svg>
+  );
+}
+
+function InstagramIcon({ size = 16, className = "" }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
+      <rect width="20" height="20" x="2" y="2" rx="5" ry="5" />
+      <path d="M16 11.37A4 4 0 1 1 12.63 8 4 4 0 0 1 16 11.37z" />
+      <line x1="17.5" x2="17.51" y1="6.5" y2="6.5" />
+    </svg>
+  );
+}
+
+function FacebookIcon({ size = 16, className = "" }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" className={className} aria-hidden="true">
+      <path d="M24 12.073c0-6.627-5.373-12-12-12s-12 5.373-12 12c0 5.99 4.388 10.954 10.125 11.854v-8.385H7.078v-3.47h3.047V9.43c0-3.007 1.792-4.669 4.533-4.669 1.312 0 2.686.235 2.686.235v2.953H15.83c-1.491 0-1.956.925-1.956 1.874v2.25h3.328l-.532 3.47h-2.796v8.385C19.612 23.027 24 18.062 24 12.073z" />
+    </svg>
+  );
+}
+
 function SiteFooter({ onNavigate }) {
-  return <footer className="site-footer"><div className="footer-main content-wrap">
-    <div><button className="brand-lockup footer-brand" onClick={() => onNavigate('/')} aria-label="MK Journeys home"><img className="brand-logo-image footer-brand-logo" src="/images/mk-journeys-logo.png" alt="MK JOURNEYS Logo" /></button><p>Shared roads. New connections. Stories that stay with you.</p></div>
-    <div className="footer-links"><span>EXPLORE</span><button onClick={() => onNavigate('/seats')}>Choose seats</button><button onClick={() => onNavigate('/booking')}>Booking status</button><button onClick={() => onNavigate('/profile')}>Your profile</button><button onClick={() => onNavigate('/privacy')}>Privacy</button><button onClick={() => onNavigate('/terms')}>Terms</button></div>
-    <div className="footer-note"><span>NEED A HAND?</span><p>For trip information and booking updates, our team will contact you through the details on your request.</p><button className="inline-link" onClick={() => onNavigate('/booking')}>Check a booking <ArrowRight size={16} /></button></div>
-  </div><div className="footer-bottom content-wrap"><span>© {new Date().getFullYear()} MK JOURNEYS</span><span>Thoughtfully travelling, together.</span><button onClick={() => onNavigate('/admin/login')}>Admin</button></div></footer>;
+  return (
+    <footer className="site-footer">
+      <div className="footer-main content-wrap">
+        {/* Column 1 — Brand and Social Media */}
+        <div className="footer-col footer-col-brand">
+          <button className="brand-lockup footer-brand" onClick={() => onNavigate('/')} aria-label="MK Journeys home">
+            <img className="brand-logo-image footer-brand-logo" src="/images/mk-journeys-logo.png" alt="MK JOURNEYS Logo" />
+          </button>
+          <p className="footer-brand-desc">Shared roads. New connections. Stories that stay with you.</p>
+          <div className="footer-social-actions">
+            <a
+              href="https://wa.me/918489344836"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="footer-action-btn footer-btn-whatsapp"
+              aria-label="Chat with MK Journeys on WhatsApp"
+            >
+              <WhatsAppIcon size={16} />
+              <span>WhatsApp</span>
+            </a>
+            <a
+              href="tel:+919344831728"
+              className="footer-action-btn footer-btn-call"
+              aria-label="Call MK Journeys at +91 93448 31728"
+            >
+              <Phone size={14} />
+              <span>Call Us</span>
+            </a>
+            <a
+              href="https://www.instagram.com/mk_journeys_official?evlk=MWJ6ZzlwaXZudjV5YQ=="
+              target="_blank"
+              rel="noopener noreferrer"
+              className="footer-action-btn footer-btn-instagram"
+              aria-label="Follow MK Journeys on Instagram"
+            >
+              <InstagramIcon size={15} />
+              <span>Instagram</span>
+            </a>
+            <a
+              href="https://www.facebook.com/share/1FmpvNigB9/"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="footer-action-btn footer-btn-facebook"
+              aria-label="Follow MK Journeys on Facebook"
+            >
+              <FacebookIcon size={15} />
+              <span>Facebook</span>
+            </a>
+          </div>
+        </div>
+
+        {/* Column 2 — Explore */}
+        <div className="footer-col footer-col-links">
+          <span className="footer-col-title">EXPLORE</span>
+          <button type="button" onClick={() => onNavigate('/seats')}>Choose seats</button>
+          <button type="button" onClick={() => onNavigate('/booking')}>Booking status</button>
+          <button type="button" onClick={() => onNavigate('/profile')}>Your profile</button>
+          <button type="button" className="footer-highlight-link" onClick={() => onNavigate('/booking')}>
+            Check a booking <ArrowRight size={13} />
+          </button>
+          <button type="button" onClick={() => onNavigate('/privacy')}>Privacy</button>
+          <button type="button" onClick={() => onNavigate('/terms')}>Terms</button>
+        </div>
+
+        {/* Column 3 — Contact & Address & Location */}
+        <div className="footer-col footer-col-contact">
+          <span className="footer-col-title">CONTACT & LOCATION</span>
+          <div className="footer-contact-details">
+            <div className="footer-contact-item">
+              <Phone size={14} className="footer-contact-icon" />
+              <div>
+                <small>Primary Contact</small>
+                <a href="tel:+919344831728" className="footer-contact-link">+91 93448 31728</a>
+              </div>
+            </div>
+            <div className="footer-contact-item">
+              <WhatsAppIcon size={14} className="footer-contact-icon" />
+              <div>
+                <small>WhatsApp Support</small>
+                <a href="https://wa.me/918489344836" target="_blank" rel="noopener noreferrer" className="footer-contact-link">+91 8489344836</a>
+              </div>
+            </div>
+            <div className="footer-contact-item">
+              <Mail size={14} className="footer-contact-icon" />
+              <div>
+                <small>Business Email</small>
+                <a href="mailto:mkjourneysofficial@gmail.com" className="footer-contact-link">mkjourneysofficial@gmail.com</a>
+              </div>
+            </div>
+
+            <div className="footer-location-card">
+              <div className="location-card-header">
+                <MapPin size={15} className="location-pin-icon" />
+                <div>
+                  <strong>MK JOURNEYS Station</strong>
+                  <small>Booking Support</small>
+                </div>
+              </div>
+              <a
+                href="https://share.google/f91S4ptP7B0pNjloD"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="footer-location-btn"
+                aria-label="Open MK Journeys Live Location on Google Maps"
+              >
+                <MapPin size={13} />
+                <span>Open Live Location</span>
+                <ExternalLink size={12} />
+              </a>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div className="footer-bottom content-wrap">
+        <span>© 2026 MK JOURNEYS</span>
+        <span className="footer-bottom-tagline">Thoughtfully travelling, together.</span>
+        <button type="button" onClick={() => onNavigate('/admin/login')} className="footer-admin-btn">Admin</button>
+      </div>
+    </footer>
+  );
 }
 
 function AuthPage({ admin = false, onNavigate, onLogin, onNotice }) {
@@ -382,49 +536,178 @@ function AuthPage({ admin = false, onNavigate, onLogin, onNotice }) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [passwordVisible, setPasswordVisible] = useState(false);
+
+  const handleGoogleSignIn = async () => {
+    setLoading(true);
+    setError('');
+    try {
+      const fbUser = await signInWithGoogle();
+      if (!fbUser) {
+        // User closed the popup, cancelled, or redirect is handled
+        return;
+      }
+      const customer = {
+        id: fbUser.uid,
+        uid: fbUser.uid,
+        name: fbUser.displayName || fbUser.email?.split('@')[0] || 'Customer',
+        email: fbUser.email || '',
+        phone: fbUser.phoneNumber || '',
+        emailVerified: Boolean(fbUser.emailVerified),
+        role: 'CUSTOMER'
+      };
+      onLogin(customer);
+      onNotice({ kind: 'success', text: 'Signed in with Google.' });
+      const next = new URLSearchParams(window.location.search).get('next');
+      onNavigate(next?.startsWith('/') && !next.startsWith('//') ? next : '/profile');
+    } catch (reason) {
+      const message = mapFirebaseError(reason);
+      if (message) setError(message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
   const submit = async (event) => {
     event.preventDefault();
-    setLoading(true); setError('');
+    setLoading(true);
+    setError('');
     const form = new FormData(event.currentTarget);
     const body = Object.fromEntries(form.entries());
+
     if ((register || reset) && body.password !== body.confirmPassword) {
       setLoading(false);
       setError('The passwords do not match.');
       return;
     }
+
     try {
-      if (forgot) {
-        await api('/api/auth/forgot-password', { method: 'POST', body: JSON.stringify({ email: body.email }) });
-        onNotice({ kind: 'info', text: 'If that account exists, password reset instructions will be sent to its email address.' });
+      // 1. Administrator Authentication (Firebase Authentication)
+      if (admin) {
+        const fbUser = await signInWithEmail(String(body.email || ''), String(body.password || ''));
+        const tokenResult = await fbUser.getIdTokenResult(true);
+        if (tokenResult.claims.admin !== true || tokenResult.claims.role !== 'ADMIN') {
+          await logOutFirebase();
+          throw new Error('This account does not have administrator privileges.');
+        }
+        if (!fbUser.emailVerified) {
+          await logOutFirebase();
+          throw new Error('Email verification is required before administrator access is permitted.');
+        }
+        const adminData = {
+          id: fbUser.uid,
+          uid: fbUser.uid,
+          name: fbUser.displayName || 'Administrator',
+          email: fbUser.email || '',
+          phone: fbUser.phoneNumber || '',
+          role: 'ADMIN',
+          emailVerified: true
+        };
+        onLogin(adminData);
+        onNotice({ kind: 'success', text: 'Administrator signed in securely.' });
+        const next = new URLSearchParams(window.location.search).get('next');
+        onNavigate(safeAdminDestination(next) || '/admin/dashboard');
         return;
       }
+
+      // 2. Customer Password Reset (Firebase Authentication)
+      if (forgot) {
+        await sendPasswordReset(String(body.email || ''));
+        onNotice({
+          kind: 'info',
+          text: 'If an account exists with that email address, password reset instructions have been sent.'
+        });
+        return;
+      }
+
       if (reset) {
-        await api('/api/auth/reset-password', { method: 'POST', body: JSON.stringify({ token: new URLSearchParams(window.location.search).get('token'), password: body.password }) });
-        onNotice({ kind: 'success', text: 'Your password has been updated. Sign in with your new password.' });
+        onNotice({
+          kind: 'info',
+          text: 'Please use the password reset link sent to your email address.'
+        });
         onNavigate('/login');
         return;
       }
-      const result = await api(admin ? '/api/admin/auth/login' : register ? '/api/auth/register' : '/api/auth/login', {
-        method: 'POST', body: JSON.stringify(body)
-      });
-      if (register && result.verificationRequired) {
-        sessionStorage.setItem('mk:verificationEmail', String(body.email || ''));
-        onNotice({ kind: 'info', text: 'Check your email for a verification link before signing in.' });
+
+      // 3. Customer Registration (Firebase Authentication)
+      if (register) {
+        const fbUser = await registerWithEmail(
+          String(body.email || ''),
+          String(body.password || ''),
+          String(body.name || ''),
+          String(body.phone || '')
+        );
+        const customer = {
+          id: fbUser.uid,
+          uid: fbUser.uid,
+          name: body.name || fbUser.displayName || 'Customer',
+          email: fbUser.email || '',
+          phone: body.phone || '',
+          emailVerified: false,
+          role: 'CUSTOMER'
+        };
+        onLogin(customer);
+        onNotice({
+          kind: 'info',
+          text: 'Account created! Please check your email to verify your address before booking.'
+        });
         onNavigate('/verify-email');
         return;
       }
-      if (!result.user) throw new Error('The authentication service returned an invalid response.');
-      onLogin(result.user);
-      onNotice({ kind: 'success', text: register ? 'Your account request was received.' : 'You are signed in.' });
+
+      // 4. Customer Login (Firebase Authentication)
+      const fbUser = await signInWithEmail(String(body.email || ''), String(body.password || ''));
+      const customer = {
+        id: fbUser.uid,
+        uid: fbUser.uid,
+        name: fbUser.displayName || fbUser.email?.split('@')[0] || 'Customer',
+        email: fbUser.email || '',
+        phone: fbUser.phoneNumber || '',
+        emailVerified: Boolean(fbUser.emailVerified),
+        role: 'CUSTOMER'
+      };
+      onLogin(customer);
+      if (!customer.emailVerified) {
+        onNotice({ kind: 'info', text: 'Signed in. Please verify your email to unlock all booking features.' });
+      } else {
+        onNotice({ kind: 'success', text: 'You are signed in.' });
+      }
       const next = new URLSearchParams(window.location.search).get('next');
-      onNavigate(admin ? safeAdminDestination(next) || '/admin/dashboard' : (next?.startsWith('/') && !next.startsWith('//') ? next : '/profile'));
-    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Unable to sign in right now.'); }
-    finally { setLoading(false); }
+      onNavigate(next?.startsWith('/') && !next.startsWith('//') ? next : '/profile');
+    } catch (reason) {
+      if (admin) {
+        setError(reason instanceof Error ? reason.message : 'Unable to sign in right now.');
+      } else {
+        const message = mapFirebaseError(reason);
+        setError(message || 'Unable to sign in right now. Please check your credentials and try again.');
+      }
+    } finally {
+      setLoading(false);
+    }
   };
+
   return <main className="auth-page">
     <div className="auth-art"><div className="auth-art-copy"><span className="eyebrow"><span className="eyebrow-dot" /> MK JOURNEYS</span><h1>{admin ? 'The people behind the journey.' : 'Your next story starts here.'}</h1><p>{admin ? 'A private workspace for authorised team members.' : 'Sign in to manage your details and continue with a booking request.'}</p></div></div>
     <div className="auth-panel"><button className="back-link" onClick={() => onNavigate('/')}><ArrowDown className="back-arrow" size={16} /> Back to home</button>
       <div className="auth-form-wrap"><div className="section-kicker">{admin ? 'TEAM ACCESS' : reset || forgot ? 'ACCOUNT RECOVERY' : register ? 'JOIN THE JOURNEY' : 'WELCOME BACK'}</div><h2>{admin ? 'Admin sign in' : reset ? 'Choose a new password' : forgot ? 'Reset your password' : register ? 'Create your account' : 'Sign in to continue'}</h2><p className="auth-helper">{admin ? 'Administrator access is limited to authorised MK JOURNEYS staff.' : reset ? 'Choose a strong password that you do not use elsewhere.' : forgot ? 'Enter your email and we will send reset instructions if an account is associated with it.' : 'Your account keeps your booking requests and passenger information together.'}</p>
+
+        {!admin && !forgot && !reset && <>
+          <button
+            type="button"
+            className="google-auth-button"
+            onClick={handleGoogleSignIn}
+            disabled={loading}
+          >
+            <svg className="google-icon" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+              <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" />
+              <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" />
+              <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z" />
+              <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z" />
+            </svg>
+            <span>Continue with Google</span>
+          </button>
+          <div className="auth-divider"><span>or continue with email</span></div>
+        </>}
+
         <form className="site-form" onSubmit={submit}>
           {register && !forgot && <label>Full name<input name="name" autoComplete="name" required maxLength={100} /></label>}
           {!reset && <label>Email address<input name="email" type="email" autoComplete="email" required maxLength={254} /></label>}
@@ -452,6 +735,11 @@ function PassengerDetailsPage({ user, onNavigate, onNotice }) {
   const submit = async (event) => {
     event.preventDefault();
     if (!user) { onNavigate(`/login?next=${encodeURIComponent('/passenger-details')}`); return; }
+    if (user && !user.emailVerified) {
+      onNotice({ kind: 'info', text: 'Please verify your email address before submitting passenger details.' });
+      onNavigate('/verify-email');
+      return;
+    }
     setPending(true); setError('');
     const form = new FormData(event.currentTarget);
     const passengers = seats.map((seatNumber, index) => ({
@@ -486,18 +774,18 @@ function PassengerDetailsPage({ user, onNavigate, onNotice }) {
     <div className="page-heading"><div className="section-kicker">BOOKING REQUEST</div><h1>Passenger details</h1><p>Share the details our team needs to review your request. No payment is collected on this website.</p></div>
     {!seats.length ? <div className="empty-panel"><TicketCheck /><h2>No seats selected yet</h2><p>Choose one or more available seats to begin a booking request.</p><button className="button" onClick={() => onNavigate('/seats')}>Choose seats <ArrowRight size={17} /></button></div> :
       <div className="passenger-grid"><section className="form-card"><div className="form-card-heading"><span className="number-tag">01</span><div><h2>Passenger information</h2><p>Add the details for each selected seat.</p></div></div>
-        <div className="assigned-seat-list">{seats.sort((a,b) => a-b).map((seat, index) => <span key={seat}><Check size={14} /> Seat {seat}{seats.length > 1 ? ` · Passenger ${index + 1}` : ''}</span>)}</div>
+        <div className="assigned-seat-list">{seats.sort((a, b) => a - b).map((seat, index) => <span key={seat}><Check size={14} /> Seat {seat}{seats.length > 1 ? ` · Passenger ${index + 1}` : ''}</span>)}</div>
         <form className="site-form passenger-form" onSubmit={submit}>
           {seats.map((seat, index) => <fieldset className="passenger-fields" key={seat}>
             <legend>Passenger {index + 1} · Seat {seat}</legend>
             <div className="form-fields-grid">
               <label>Full name *<input name={`passengers[${index}].fullName`} autoComplete={index === 0 ? 'name' : 'off'} required maxLength={100} defaultValue={index === 0 ? user?.name : ''} /></label>
               <label>Email address *<input name={`passengers[${index}].email`} type="email" autoComplete={index === 0 ? 'email' : 'off'} required maxLength={254} defaultValue={index === 0 ? user?.email : ''} /></label>
-              <label>Mobile number 1*<input name={`passengers[${index}].phone`} type="tel" autoComplete={index === 0 ? 'tel' : 'off'} required maxLength={20} defaultValue={index === 0 ? user?.phone : ''} /></label>
+              <label>Mobile number 1-Enter Acive Number*<input name={`passengers[${index}].phone`} type="tel" autoComplete={index === 0 ? 'tel' : 'off'} required maxLength={20} defaultValue={index === 0 ? user?.phone : ''} /></label>
               <label>Aadhaar number (optional)<input name={`passengers[${index}].aadhaarNumber`} type="text" inputMode="numeric" autoComplete="off" maxLength={12} pattern="[0-9]{12}" aria-describedby={`aadhaar-help-${index}`} /><span className="field-help" id={`aadhaar-help-${index}`}>Stored encrypted and never shown in passenger lists.</span></label>
-              <label>Emergency contact name *<input name={`passengers[${index}].emergencyName`} required maxLength={100} /></label>
-              <label>Emergency contact phone *<input name={`passengers[${index}].emergencyPhone`} type="tel" required maxLength={20} /></label>
-              <label className="form-span">Residential address *<textarea name={`passengers[${index}].address`} autoComplete={index === 0 ? 'street-address' : 'off'} required maxLength={500} rows={3} /></label>
+              <label>Mobile Number 2*<input name={`passengers[${index}].emergencyName`} required maxLength={100} /></label>
+              <label>Emergency contact phone (optional) *<input name={`passengers[${index}].emergencyPhone`} type="tel" required maxLength={20} /></label>
+              <label className="form-span">Enter Your address *<textarea name={`passengers[${index}].address`} autoComplete={index === 0 ? 'street-address' : 'off'} required maxLength={500} rows={3} /></label>
             </div>
           </fieldset>)}
           <p className="privacy-note"><ShieldCheck size={16} /> We only collect information needed to manage your booking request. Avoid sending identity document numbers.</p>
@@ -505,7 +793,7 @@ function PassengerDetailsPage({ user, onNavigate, onNotice }) {
           {error && <div className="form-error" role="alert">{error}</div>}
           <button className="button form-submit" disabled={pending}>{pending ? 'Submitting request…' : 'Submit booking request'} <ArrowRight size={18} /></button>
         </form>
-      </section><aside className="request-summary"><div className="section-kicker">YOUR REQUEST</div><h3>Seats selected</h3><div className="request-seat-numbers">{seats.sort((a,b) => a-b).map((seat) => <span key={seat}>{seat}</span>)}</div><div className="summary-rule" /><p>Requests are reviewed by the MK JOURNEYS team. Payment arrangements and trip updates are handled directly by the administrator.</p><div className="pending-pill"><span /> Pending admin review</div></aside></div>}
+      </section><aside className="request-summary"><div className="section-kicker">YOUR BOOKINGS</div><h3>Seats selected</h3><div className="request-seat-numbers">{seats.sort((a, b) => a - b).map((seat) => <span key={seat}>{seat}</span>)}</div><div className="summary-rule" /><p>Requests are reviewed by the MK JOURNEYS team. Payment arrangements and trip updates are handled directly by the administrator.</p><div className="pending-pill"><span /> Pending admin review</div></aside></div>}
   </div></main>;
 }
 
@@ -574,41 +862,83 @@ function TicketVerificationPage({ token }) {
   </div></main>;
 }
 
-function VerifyEmailPage({ onNavigate, onNotice }) {
-  const [message, setMessage] = useState('Verifying your email address…');
-  const [email, setEmail] = useState(() => sessionStorage.getItem('mk:verificationEmail') || '');
+function VerifyEmailPage({ customerUser, onUserUpdate, onNavigate, onNotice }) {
   const [sending, setSending] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState('');
-  useEffect(() => {
-    const token = new URLSearchParams(window.location.search).get('token');
-    if (!token) {
-      setMessage('Use the link in your email, or request a new verification email below.');
-      return;
-    }
-    api('/api/auth/verify-email', { method: 'POST', body: JSON.stringify({ token }) })
-      .then(() => {
-        sessionStorage.removeItem('mk:verificationEmail');
-        setMessage('Your email address is verified. You can now sign in.');
-      })
-      .catch((reason) => setMessage(reason instanceof Error ? reason.message : 'Email verification could not be completed.'));
-  }, []);
+  const [feedback, setFeedback] = useState('');
+
+  const emailDisplay = customerUser?.email || sessionStorage.getItem('mk:verificationEmail') || 'your email address';
+
   const resend = async (event) => {
-    event.preventDefault();
+    event?.preventDefault();
     setSending(true);
     setError('');
+    setFeedback('');
     try {
-      const result = await api('/api/auth/resend-verification', {
-        method: 'POST',
-        body: JSON.stringify({ email })
-      });
-      setMessage(result.message);
+      if (!firebaseAuth.currentUser) {
+        throw new Error('Please sign in first to resend a verification email.');
+      }
+      await sendEmailVerificationLink(firebaseAuth.currentUser);
+      setFeedback(`A new verification email has been sent to ${emailDisplay}. Please check your inbox and spam folder.`);
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'Verification email could not be requested.');
+      setError(mapFirebaseError(reason) || 'Verification email could not be resent. Please try again later.');
     } finally {
       setSending(false);
     }
   };
-  return <main className="subpage-shell"><div className="access-prompt"><span className="status-icon"><BadgeCheck /></span><div className="section-kicker">EMAIL VERIFICATION</div><h1>Verify your account</h1><p role="status">{message}</p><form className="site-form" onSubmit={resend}><label>Email address<input name="email" type="email" autoComplete="email" maxLength={254} required value={email} onChange={(event) => setEmail(event.target.value)} /></label>{error && <div className="form-error" role="alert">{error}</div>}<button className="button" type="submit" disabled={sending}>{sending ? 'Requesting…' : 'Resend verification email'} <ArrowRight size={17} /></button></form><button className="outline-button" onClick={() => { onNotice({ kind: 'info', text: 'Sign in using your verified email address.' }); onNavigate('/login'); }}>Continue to sign in</button></div></main>;
+
+  const handleRefresh = async () => {
+    setRefreshing(true);
+    setError('');
+    setFeedback('');
+    try {
+      const refreshedUser = await reloadCurrentUser();
+      if (refreshedUser?.emailVerified) {
+        if (onUserUpdate) {
+          onUserUpdate({
+            id: refreshedUser.uid,
+            uid: refreshedUser.uid,
+            name: refreshedUser.displayName || refreshedUser.email?.split('@')[0] || 'Customer',
+            email: refreshedUser.email || '',
+            phone: refreshedUser.phoneNumber || '',
+            emailVerified: true,
+            role: 'CUSTOMER'
+          });
+        }
+        onNotice({ kind: 'success', text: 'Email verified successfully! You can now choose your seats.' });
+        onNavigate('/seats');
+      } else {
+        setError('Your email is not verified yet. Please open the link in your email first, then click "Refresh verification status".');
+      }
+    } catch (reason) {
+      setError(mapFirebaseError(reason) || 'Unable to refresh verification status.');
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  return <main className="subpage-shell"><div className="access-prompt">
+    <span className="status-icon"><BadgeCheck /></span>
+    <div className="section-kicker">EMAIL VERIFICATION</div>
+    <h1>Verify your account</h1>
+    <p role="status">
+      We have sent a verification link to <strong>{emailDisplay}</strong>. Please check your inbox to confirm your email before proceeding with booking.
+    </p>
+    {feedback && <div style={{ color: '#efad4b', fontSize: '12px', margin: '12px 0', textAlign: 'center' }} role="status">{feedback}</div>}
+    {error && <div className="form-error" role="alert">{error}</div>}
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', width: '100%', maxWidth: '320px', margin: '22px auto 0' }}>
+      <button className="button" type="button" onClick={handleRefresh} disabled={refreshing}>
+        {refreshing ? 'Checking status…' : 'I have verified my email'} <ArrowRight size={17} />
+      </button>
+      <button className="outline-button" type="button" onClick={resend} disabled={sending}>
+        {sending ? 'Sending link…' : 'Resend verification email'}
+      </button>
+      <button className="outline-button" type="button" onClick={() => onNavigate('/seats')}>
+        Back to seats
+      </button>
+    </div>
+  </div></main>;
 }
 
 function PolicyPage({ privacy, onNavigate }) {
@@ -667,9 +997,10 @@ function TicketPreviewModal({ reference, onClose }) {
 
     const loadTicketPreview = async () => {
       try {
+        const authHeaders = await getCustomerAuthHeaders();
         const response = await fetch(apiUrl(`/api/tickets/${encodeURIComponent(reference)}/preview`), {
           credentials: 'include',
-          headers: { Accept: 'text/html' },
+          headers: { Accept: 'text/html', ...authHeaders },
           signal: controller.signal
         });
         const contentType = response.headers.get('content-type') || '';
@@ -734,9 +1065,10 @@ function TicketPreviewModal({ reference, onClose }) {
     setDownloading(true);
     setDownloadError('');
     try {
+      const authHeaders = await getCustomerAuthHeaders();
       const response = await fetch(apiUrl(`/api/tickets/${encodeURIComponent(reference)}/download`), {
         credentials: 'include',
-        headers: { Accept: 'application/pdf' }
+        headers: { Accept: 'application/pdf', ...authHeaders }
       });
       if (!response.ok) {
         let message = 'The ticket PDF could not be downloaded.';
@@ -887,7 +1219,7 @@ function ProfilePage({ user, authReady, authError, onNavigate, onLogout, onUserU
   return <main className="subpage-shell"><div className="content-wrap profile-wrap"><div className="section-kicker">YOUR ACCOUNT</div><h1>Welcome back, {user.name.split(' ')[0]}.</h1><p className="profile-lead">Your details and booking requests, all in one place.</p>
     <div className="profile-grid">
       <section className="profile-card">
-        <div className="profile-avatar">{user.name.slice(0,1).toUpperCase()}</div><div><h2>{user.name}</h2><p>{user.email}</p>{user.phone && <p>{user.phone}</p>}</div><span className="verified-badge"><BadgeCheck size={15} /> Customer</span>
+        <div className="profile-avatar">{user.name.slice(0, 1).toUpperCase()}</div><div><h2>{user.name}</h2><p>{user.email}</p>{user.phone && <p>{user.phone}</p>}</div><span className="verified-badge"><BadgeCheck size={15} /> Customer</span>
         <button className="outline-button" onClick={() => { setProfileError(''); setEditingProfile((editing) => !editing); }}>{editingProfile ? 'Cancel edit' : 'Edit profile'}</button><button className="outline-button" onClick={onLogout}>Sign out</button>
         {profileError && <div className="inline-error" role="alert">{profileError}</div>}
         {editingProfile && <form className="site-form profile-edit-form" onSubmit={saveProfile} aria-busy={saving}><label>Full name<input name="name" required maxLength={100} defaultValue={user.name} /></label><label>Mobile number<input name="phone" type="tel" required maxLength={20} defaultValue={user.phone || ''} /></label><button className="button" type="submit" disabled={saving}>{saving ? 'Saving…' : 'Save profile'} <Check size={15} /></button></form>}
@@ -903,12 +1235,12 @@ function ProfilePage({ user, authReady, authError, onNavigate, onLogout, onUserU
             <div className="booking-row">
               <span className="booking-row-icon"><BusFront size={24} /></span>
               <span className="booking-details"><strong>{reference}</strong><small>{seats ? `Seats ${seats}` : 'Strangers Trip booking request'}</small></span>
-              <span className={`status-label status-${status.toLowerCase().replaceAll('_', '-')}`}>{status.replaceAll('_',' ')}</span>
+              <span className={`status-label status-${status.toLowerCase().replaceAll('_', '-')}`}>{status.replaceAll('_', ' ')}</span>
             </div>
             <div className="booking-actions">
               <button className="booking-action-button" type="button" onClick={() => onNavigate(`/booking/${encodeURIComponent(reference)}`)}>View Status <ChevronRight size={16} /></button>
               {booking.ticketAvailable === true && <button className="booking-action-button" type="button" onClick={() => setTicketPreviewReference(reference)}>Get Ticket <TicketCheck size={16} /></button>}
-              {['PENDING','UNDER_REVIEW','CONFIRMED'].includes(status) && <button className="booking-action-button cancel-link" type="button" disabled={cancellationPending !== null} onClick={() => requestCancellation(reference)}>{cancellationPending === reference ? 'Requesting cancellation…' : 'Request Cancellation'} <X size={15} /></button>}
+              {['PENDING', 'UNDER_REVIEW', 'CONFIRMED'].includes(status) && <button className="booking-action-button cancel-link" type="button" disabled={cancellationPending !== null} onClick={() => requestCancellation(reference)}>{cancellationPending === reference ? 'Requesting cancellation…' : 'Request Cancellation'} <X size={15} /></button>}
             </div>
           </article>;
         }) : !bookingError && <div className="profile-empty"><TicketCheck size={24} /><p>Your booking requests will appear here.</p><button className="inline-link" onClick={() => onNavigate('/seats')}>Choose seats <ArrowRight size={16} /></button></div>}
@@ -1044,7 +1376,11 @@ function AdminPage({ route, onNavigate, user, onLogout, onUserUpdate }) {
     const params = new URLSearchParams({ format: 'csv', scope });
     if (scope === 'passengers' && query.trim()) params.set('q', query.trim());
     try {
-      const response = await fetch(apiUrl(`/api/admin/reports/export?${params.toString()}`), { credentials: 'include' });
+      const authHeaders = await getAuthHeaders();
+      const response = await fetch(apiUrl(`/api/admin/reports/export?${params.toString()}`), {
+        credentials: 'include',
+        headers: { ...authHeaders }
+      });
       if (!response.ok) throw new Error('Report export is unavailable.');
       const url = URL.createObjectURL(await response.blob());
       const anchor = document.createElement('a');
@@ -1055,16 +1391,16 @@ function AdminPage({ route, onNavigate, user, onLogout, onUserUpdate }) {
     } catch (reason) { setError(reason instanceof Error ? reason.message : 'Report export failed.'); }
   };
   return <main className="subpage-shell"><div className="content-wrap admin-wrap"><div className="admin-page-heading"><div><div className="section-kicker">PRIVATE WORKSPACE</div><h1>{section === 'settings' ? 'Settings' : section === 'scan' ? 'Scan Passenger Ticket' : section === 'dashboard' ? 'Admin dashboard' : config?.title || 'Admin tools'}</h1><p className="profile-lead">{section === 'settings' ? 'Manage your website configuration and business operations.' : section === 'scan' ? 'Verify passenger tickets against current booking and payment records.' : section === 'dashboard' ? 'Booking activity and seat allocation overview.' : 'Manage MK JOURNEYS booking operations.'}</p></div><div className="admin-profile-actions"><span className="admin-profile-label"><UserRound size={15} />{user?.name || 'Admin'}</span><button type="button" className={`admin-settings-shortcut ${section === 'settings' ? 'active' : ''}`} onClick={() => navigateAdmin('/admin/settings')} aria-label="Settings" title="Settings"><Settings size={17} /></button><button type="button" className="admin-logout-button" onClick={() => { if (!settingsDirty || window.confirm('You have unsaved settings. Leave this page and discard them?')) void onLogout(); }} aria-label="Log out of admin" title="Logout"><LogOut size={17} /></button></div></div>{error ? <div className="inline-error" role="alert">{error}</div> : null}
-    <nav className="admin-nav" aria-label="Administrator sections">{[['dashboard','Dashboard'],['bookings','Bookings'],['passengers','Passengers'],['scan','Tickets'],['seats','Seats'],['payments','Payments'],['reports','Reports'],['activity-logs','Activity']].map(([path,label]) => <button className={section === path ? 'active' : ''} key={path} onClick={() => navigateAdmin(`/admin/${path}`)}>{label}</button>)}</nav>
-    {section === 'scan' ? <React.Suspense fallback={<div className="admin-empty">Opening ticket scanner…</div>}><AdminTicketScanner /></React.Suspense> : section === 'dashboard' ? loading ? <div className="admin-empty" role="status">Loading dashboard…</div> : <div className="admin-stat-grid" ref={statGridRef}>{[['Booking requests','totalBookings'],['Pending review','pendingBookings'],['Confirmed','confirmedBookings'],['Cancelled','cancelledBookings'],['Seats booked','allocatedSeats'],['Available seats','availableSeats'],['Temporarily locked','lockedSeats'],['Disabled seats','unavailableSeats']].map(([label,key]) => <div className="admin-stat" key={key}><span>{label}</span><strong>{stats ? String(stats[key] ?? '—') : '—'}</strong></div>)}</div> : section === 'settings' ? <AdminSettingsPage onDirtyChange={setSettingsDirty} onProfileUpdated={updateAdminProfile} /> :
-      <section className="admin-data-card"><div className="admin-data-heading"><div><div className="section-kicker">MANAGEMENT</div><h2>{config?.title || 'Admin tools'}</h2></div>{['reports','passengers'].includes(section) && <button className="outline-button" onClick={downloadCsv}>{section === 'reports' ? 'Export reports CSV' : 'Export passenger CSV'}</button>}</div>
+    <nav className="admin-nav" aria-label="Administrator sections">{[['dashboard', 'Dashboard'], ['bookings', 'Bookings'], ['passengers', 'Passengers'], ['scan', 'Tickets'], ['seats', 'Seats'], ['payments', 'Payments'], ['reports', 'Reports'], ['activity-logs', 'Activity']].map(([path, label]) => <button className={section === path ? 'active' : ''} key={path} onClick={() => navigateAdmin(`/admin/${path}`)}>{label}</button>)}</nav>
+    {section === 'scan' ? <React.Suspense fallback={<div className="admin-empty">Opening ticket scanner…</div>}><AdminTicketScanner /></React.Suspense> : section === 'dashboard' ? loading ? <div className="admin-empty" role="status">Loading dashboard…</div> : <div className="admin-stat-grid" ref={statGridRef}>{[['Booking requests', 'totalBookings'], ['Pending review', 'pendingBookings'], ['Confirmed', 'confirmedBookings'], ['Cancelled', 'cancelledBookings'], ['Seats booked', 'allocatedSeats'], ['Available seats', 'availableSeats'], ['Temporarily locked', 'lockedSeats'], ['Disabled seats', 'unavailableSeats']].map(([label, key]) => <div className="admin-stat" key={key}><span>{label}</span><strong>{stats ? String(stats[key] ?? '—') : '—'}</strong></div>)}</div> : section === 'settings' ? <AdminSettingsPage onDirtyChange={setSettingsDirty} onProfileUpdated={updateAdminProfile} /> :
+      <section className="admin-data-card"><div className="admin-data-heading"><div><div className="section-kicker">MANAGEMENT</div><h2>{config?.title || 'Admin tools'}</h2></div>{['reports', 'passengers'].includes(section) && <button className="outline-button" onClick={downloadCsv}>{section === 'reports' ? 'Export reports CSV' : 'Export passenger CSV'}</button>}</div>
         {section === 'passengers' && <label className="admin-search">Search passengers<input value={query} onChange={(event) => { setQuery(event.target.value); setPage(1); }} placeholder="Search name, email or phone" /></label>}
-        {loading ? <div className="admin-empty" role="status">Loading {config?.title.toLowerCase() || 'dashboard'}…</div> : records.length && section !== 'settings' ? <div className="admin-table-scroll"><table className="admin-table"><thead><tr>{displayFields.map((field) => <th key={field}>{field.replace(/[A-Z]/g, (letter) => ` ${letter}`).replace(/^./, (letter) => letter.toUpperCase())}</th>)}{['bookings','payments','seats'].includes(section) && <th>Actions</th>}</tr></thead><tbody>{records.map((record, index) => {
+        {loading ? <div className="admin-empty" role="status">Loading {config?.title.toLowerCase() || 'dashboard'}…</div> : records.length && section !== 'settings' ? <div className="admin-table-scroll"><table className="admin-table"><thead><tr>{displayFields.map((field) => <th key={field}>{field.replace(/[A-Z]/g, (letter) => ` ${letter}`).replace(/^./, (letter) => letter.toUpperCase())}</th>)}{['bookings', 'payments', 'seats'].includes(section) && <th>Actions</th>}</tr></thead><tbody>{records.map((record, index) => {
           const recordId = String(record.id || record.reference || index);
           const paymentReference = String(record.bookingReference);
           return <tr key={recordId}>
             {displayFields.map((field) => <td key={field}>{Array.isArray(record[field]) ? record[field].join(', ') : String(record[field] ?? '—')}</td>)}
-            {section === 'bookings' && <td className="admin-actions">{['PENDING','UNDER_REVIEW'].includes(String(record.status)) && <><button disabled={pendingId === recordId} onClick={() => updateBooking(recordId, 'CONFIRMED')}>Approve</button><button disabled={pendingId === recordId} onClick={() => updateBooking(recordId, 'REJECTED')}>Reject</button></>}{record.status === 'CANCELLATION_REQUESTED' && <><button disabled={pendingId === recordId} onClick={() => updateBooking(recordId, 'CONFIRMED')}>Restore booking</button><button disabled={pendingId === recordId} onClick={() => updateBooking(recordId, 'CANCELLED')}>Cancel booking</button></>}{record.status === 'CANCELLED' && <button disabled={pendingId === recordId} onClick={() => updateBooking(recordId, 'REFUND_PENDING')}>Start refund</button>}{record.status === 'REFUND_PENDING' && <button disabled={pendingId === recordId} onClick={() => updateBooking(recordId, 'REFUNDED')}>Mark refunded</button>}{typeof record.whatsAppUrl === 'string' && <a href={record.whatsAppUrl} target="_blank" rel="noreferrer">Open WhatsApp</a>}</td>}
+            {section === 'bookings' && <td className="admin-actions">{['PENDING', 'UNDER_REVIEW'].includes(String(record.status)) && <><button disabled={pendingId === recordId} onClick={() => updateBooking(recordId, 'CONFIRMED')}>Approve</button><button disabled={pendingId === recordId} onClick={() => updateBooking(recordId, 'REJECTED')}>Reject</button></>}{record.status === 'CANCELLATION_REQUESTED' && <><button disabled={pendingId === recordId} onClick={() => updateBooking(recordId, 'CONFIRMED')}>Restore booking</button><button disabled={pendingId === recordId} onClick={() => updateBooking(recordId, 'CANCELLED')}>Cancel booking</button></>}{record.status === 'CANCELLED' && <button disabled={pendingId === recordId} onClick={() => updateBooking(recordId, 'REFUND_PENDING')}>Start refund</button>}{record.status === 'REFUND_PENDING' && <button disabled={pendingId === recordId} onClick={() => updateBooking(recordId, 'REFUNDED')}>Mark refunded</button>}{typeof record.whatsAppUrl === 'string' && <a href={record.whatsAppUrl} target="_blank" rel="noreferrer">Open WhatsApp</a>}</td>}
             {section === 'payments' && <td className="admin-actions">{Array.isArray(record.allowedTransitions) && record.allowedTransitions.filter(isPaymentStatus).map((nextStatus) => <button key={nextStatus} disabled={pendingId === paymentReference} onClick={() => updatePayment(paymentReference, nextStatus)}>{paymentActionLabels[nextStatus]}</button>)}</td>}
             {section === 'seats' && <td className="admin-actions">{record.status === 'AVAILABLE' && <button disabled={pendingId === String(record.number)} onClick={() => updateSeat(Number(record.number), false)}>Disable seat</button>}{record.status === 'UNAVAILABLE' && <button disabled={pendingId === String(record.number)} onClick={() => updateSeat(Number(record.number), true)}>Enable seat</button>}</td>}
           </tr>;
@@ -1363,11 +1699,14 @@ function AdminSettingsPage({ onDirtyChange, onProfileUpdated }) {
 
 export const App = () => {
   const [route, setRoute] = useState(routeNow);
-  const [user, setUser] = useState(null);
+  const [customerUser, setCustomerUser] = useState(null);
+  const [adminUser, setAdminUser] = useState(null);
+  const [customerAuthReady, setCustomerAuthReady] = useState(false);
+  const [adminAuthReady, setAdminAuthReady] = useState(false);
   const [notice, setNotice] = useState(null);
-  const [authReady, setAuthReady] = useState(false);
-  const [authError, setAuthError] = useState('');
   const [pageKey, setPageKey] = useState(0);
+
+  const authReady = customerAuthReady && adminAuthReady;
 
   const navigate = useCallback((path) => {
     const [pathname, search = ''] = path.split('?');
@@ -1382,65 +1721,130 @@ export const App = () => {
     setPageKey((k) => k + 1);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }, []);
-  const logout = useCallback(async () => {
+
+  // Separate, independent customer logout (Firebase only)
+  const logoutCustomer = useCallback(async () => {
     try {
-      await api('/api/auth/logout', { method: 'POST' });
-      setUser(null);
+      await logOutFirebase();
+      setCustomerUser(null);
       navigate('/');
-    } catch (reason) {
-      setNotice({ kind: 'error', text: reason instanceof Error ? reason.message : 'Log out failed. Please try again.' });
+      setNotice({ kind: 'info', text: 'You have signed out.' });
+    } catch {
+      setNotice({ kind: 'error', text: 'Customer sign out could not be completed.' });
     }
   }, [navigate]);
+
+  // Administrator logout (Firebase client sign-out)
+  const logoutAdmin = useCallback(async () => {
+    try {
+      await logOutFirebase();
+      setAdminUser(null);
+      navigate('/');
+      setNotice({ kind: 'info', text: 'Administrator signed out.' });
+    } catch (reason) {
+      setNotice({ kind: 'error', text: reason instanceof Error ? reason.message : 'Administrator sign out failed.' });
+    }
+  }, [navigate]);
+
   useEffect(() => {
     const handlePop = () => { setRoute(routeNow()); setPageKey((k) => k + 1); };
     window.addEventListener('popstate', handlePop);
-    api('/api/auth/me')
-      .then((result) => setUser(result.user))
-      .catch((reason) => {
-        setUser(null);
-        setAuthError(reason instanceof ApiError && reason.status === 401
-          ? ''
-          : reason instanceof Error ? reason.message : 'Your account could not be verified. Please try again.');
+
+    // Safely check if a mobile Google Sign-In redirect just completed
+    checkRedirectResult()
+      .then((user) => {
+        if (user) {
+          setNotice({ kind: 'success', text: 'Signed in with Google.' });
+        }
       })
-      .finally(() => setAuthReady(true));
-    return () => window.removeEventListener('popstate', handlePop);
+      .catch((err) => {
+        const msg = mapFirebaseError(err);
+        if (msg) setNotice({ kind: 'error', text: msg });
+      });
+
+    // Unified Firebase Authentication Stream: Detects either customer or administrator based on custom claims
+    const unsubscribeFirebase = onAuthStateChanged(firebaseAuth, async (fbUser) => {
+      if (fbUser) {
+        try {
+          const tokenResult = await fbUser.getIdTokenResult();
+          if (tokenResult.claims.admin === true && tokenResult.claims.role === 'ADMIN') {
+            setAdminUser({
+              id: fbUser.uid,
+              uid: fbUser.uid,
+              name: fbUser.displayName || 'Administrator',
+              email: fbUser.email || '',
+              phone: fbUser.phoneNumber || '',
+              emailVerified: Boolean(fbUser.emailVerified),
+              role: 'ADMIN'
+            });
+            setCustomerUser(null);
+          } else {
+            setCustomerUser({
+              id: fbUser.uid,
+              uid: fbUser.uid,
+              name: fbUser.displayName || fbUser.email?.split('@')[0] || 'Customer',
+              email: fbUser.email || '',
+              phone: fbUser.phoneNumber || '',
+              emailVerified: Boolean(fbUser.emailVerified),
+              role: 'CUSTOMER'
+            });
+            setAdminUser(null);
+          }
+        } catch {
+          setCustomerUser(null);
+          setAdminUser(null);
+        }
+      } else {
+        setCustomerUser(null);
+        setAdminUser(null);
+      }
+      setCustomerAuthReady(true);
+      setAdminAuthReady(true);
+    });
+
+    return () => {
+      unsubscribeFirebase();
+      window.removeEventListener('popstate', handlePop);
+    };
   }, []);
-  useEffect(() => {
-    if (user && authError) setAuthError('');
-  }, [authError, user]);
+
   useEffect(() => {
     if (!notice) return;
     const timer = window.setTimeout(() => setNotice(null), 5000);
     return () => window.clearTimeout(timer);
   }, [notice]);
+
+  // Administrator route protection (server-verified role only)
   useEffect(() => {
     const isProtectedAdminRoute = route.path.startsWith('/admin') && route.path !== '/admin' && route.path !== '/admin/login';
-    if (authReady && isProtectedAdminRoute && user?.role !== 'ADMIN') {
+    if (adminAuthReady && isProtectedAdminRoute && adminUser?.role !== 'ADMIN') {
       navigate(`/admin/login?next=${encodeURIComponent(route.path)}`);
     }
-  }, [authReady, navigate, route.path, user]);
+  }, [adminAuthReady, navigate, route.path, adminUser]);
 
   const path = route.path;
   const isAuth = path === '/login' || path === '/register' || path === '/forgot-password' || path === '/reset-password' || path === '/admin/login' || path === '/admin';
+  const activeHeaderUser = path.startsWith('/admin') ? adminUser : customerUser;
+
   return <>
     <IntroLoader applicationReady={authReady} />
     <div className="app-root">
       {notice && <div className={`site-notice notice-${notice.kind}`} role="status">{notice.text}<button onClick={() => setNotice(null)} aria-label="Dismiss"><X size={16} /></button></div>}
-      {!isAuth && <AppHeader user={user} routeKey={`${route.path}${route.search}`} onNavigate={navigate} />}
+      {!isAuth && <AppHeader user={activeHeaderUser} routeKey={`${route.path}${route.search}`} onNavigate={navigate} />}
       <div key={pageKey} className="page-enter">
         {path === '/' && <HomePage onNavigate={navigate} />}
-        {path === '/seats' && <SeatSelectionPage user={user} onNavigate={navigate} onNotice={setNotice} />}
-        {(path === '/login' || path === '/register' || path === '/forgot-password' || path === '/reset-password') && <AuthPage onNavigate={navigate} onLogin={setUser} onNotice={setNotice} />}
-        {path === '/admin' && <AuthPage admin onNavigate={navigate} onLogin={setUser} onNotice={setNotice} />}
-        {path === '/passenger-details' && <PassengerDetailsPage user={user} onNavigate={navigate} onNotice={setNotice} />}
+        {path === '/seats' && <SeatSelectionPage user={customerUser} onNavigate={navigate} onNotice={setNotice} />}
+        {(path === '/login' || path === '/register' || path === '/forgot-password' || path === '/reset-password') && <AuthPage onNavigate={navigate} onLogin={setCustomerUser} onNotice={setNotice} />}
+        {path === '/admin' && <AuthPage admin onNavigate={navigate} onLogin={setAdminUser} onNotice={setNotice} />}
+        {path === '/passenger-details' && <PassengerDetailsPage user={customerUser} onNavigate={navigate} onNotice={setNotice} />}
         {(path === '/booking' || path.startsWith('/booking/')) && <BookingPage route={route} onNavigate={navigate} />}
         {path.startsWith('/tickets/verify/') && <TicketVerificationPage token={path.slice('/tickets/verify/'.length)} />}
-        {path === '/verify-email' && <VerifyEmailPage onNavigate={navigate} onNotice={setNotice} />}
+        {path === '/verify-email' && <VerifyEmailPage customerUser={customerUser} onUserUpdate={setCustomerUser} onNavigate={navigate} onNotice={setNotice} />}
         {path === '/privacy' && <PolicyPage privacy onNavigate={navigate} />}
         {path === '/terms' && <PolicyPage privacy={false} onNavigate={navigate} />}
-        {path === '/profile' && <ProfilePage user={user} authReady={authReady} authError={authError} onNavigate={navigate} onUserUpdate={setUser} onLogout={logout} />}
-        {path.startsWith('/admin') && path !== '/admin/login' && path !== '/admin' && authReady && user?.role === 'ADMIN' && <AdminPage route={route} onNavigate={navigate} user={user} onLogout={logout} onUserUpdate={setUser} />}
-        {path === '/admin/login' && <AuthPage admin onNavigate={navigate} onLogin={setUser} onNotice={setNotice} />}
+        {path === '/profile' && <ProfilePage user={customerUser} authReady={customerAuthReady} authError="" onNavigate={navigate} onUserUpdate={setCustomerUser} onLogout={logoutCustomer} />}
+        {path.startsWith('/admin') && path !== '/admin/login' && path !== '/admin' && adminAuthReady && adminUser?.role === 'ADMIN' && <AdminPage route={route} onNavigate={navigate} user={adminUser} onLogout={logoutAdmin} onUserUpdate={setAdminUser} />}
+        {path === '/admin/login' && <AuthPage admin onNavigate={navigate} onLogin={setAdminUser} onNotice={setNotice} />}
         {path !== '/seats' && path !== '/passenger-details' && path !== '/login' && path !== '/register' && path !== '/forgot-password' && path !== '/reset-password' && path !== '/verify-email' && path !== '/admin/login' && path !== '/admin' && path !== '/' && path !== '/privacy' && path !== '/terms' && !path.startsWith('/booking') && !path.startsWith('/tickets/verify/') && path !== '/profile' && !path.startsWith('/admin') && <AccessPrompt onNavigate={navigate} />}
       </div>
     </div>

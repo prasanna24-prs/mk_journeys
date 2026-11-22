@@ -63,3 +63,48 @@ export const scrollTriggerDefaults = {
   start: 'top 88%',
   toggleActions: 'play none none none',
 };
+
+/**
+ * Shared singleton IntersectionObserver for high-performance scroll reveals.
+ * Dispatches reveal events off the main scroll thread without layout thrashing.
+ */
+let sharedObserver = null;
+const observerCallbacks = new Map();
+
+export function observeScrollReveal(element, onReveal) {
+  if (typeof window === 'undefined' || !('IntersectionObserver' in window)) {
+    onReveal();
+    return () => {};
+  }
+
+  if (!sharedObserver) {
+    sharedObserver = new IntersectionObserver(
+      (entries) => {
+        for (let i = 0; i < entries.length; i += 1) {
+          const entry = entries[i];
+          if (entry.isIntersecting) {
+            const cb = observerCallbacks.get(entry.target);
+            if (cb) {
+              cb(entry);
+              observerCallbacks.delete(entry.target);
+              sharedObserver.unobserve(entry.target);
+            }
+          }
+        }
+      },
+      {
+        root: null,
+        rootMargin: '0px 0px -40px 0px',
+        threshold: 0,
+      }
+    );
+  }
+
+  observerCallbacks.set(element, onReveal);
+  sharedObserver.observe(element);
+
+  return () => {
+    observerCallbacks.delete(element);
+    sharedObserver.unobserve(element);
+  };
+}

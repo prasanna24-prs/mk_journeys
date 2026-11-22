@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { BrowserQRCodeReader } from '@zxing/browser';
 import { Camera, CameraOff, Check, CircleAlert, RotateCcw, ScanLine, Search, ShieldCheck } from 'lucide-react';
-import { apiUrl } from '../services/api';
+import { apiUrl, getAuthHeaders } from '../services/api';
 
 const statusLabels = {
   VALID: 'VALID — confirmed booking and verified payment',
@@ -36,10 +36,11 @@ function formatDate(value) {
 }
 
 async function submitTicketVerification(value) {
+  const authHeaders = await getAuthHeaders();
   const response = await fetch(apiUrl('/api/admin/tickets/verify'), {
     method: 'POST',
     credentials: 'include',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...authHeaders },
     body: JSON.stringify(lookupValue(value))
   });
   const payload = await response.json();

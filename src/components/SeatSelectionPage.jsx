@@ -108,6 +108,11 @@ export const SeatSelectionPage = ({ user, onNavigate, onNotice }) => {
       onNavigate(`/login?next=${encodeURIComponent(`/seats?seat=${seat.number}`)}`);
       return;
     }
+    if (!user.emailVerified) {
+      onNotice({ kind: 'info', text: 'Please verify your email address before choosing seats.' });
+      onNavigate('/verify-email');
+      return;
+    }
     if (selected.includes(seat.number)) {
       try {
         await seatService.releaseSeatLock(seat.number);
@@ -166,6 +171,11 @@ export const SeatSelectionPage = ({ user, onNavigate, onNotice }) => {
     }
     if (!user) {
       onNavigate(`/login?next=${encodeURIComponent('/seats')}`);
+      return;
+    }
+    if (!user.emailVerified) {
+      onNotice({ kind: 'info', text: 'Please verify your email address before continuing.' });
+      onNavigate('/verify-email');
       return;
     }
     if (!selected.length) return;

@@ -1,4 +1,12 @@
-import 'dotenv/config';
+import dotenv from 'dotenv';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+dotenv.config();
+try {
+  const serverEnvPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../.env');
+  dotenv.config({ path: serverEnvPath });
+} catch {}
 
 export class ConfigurationError extends Error {
   constructor(message) {
@@ -57,6 +65,7 @@ export function parseConfig(env = process.env) {
   const smtpPassword = env.SMTP_PASSWORD || '';
   const mailFrom = env.MAIL_FROM?.trim() || '';
   const smtpSecure = readBoolean(env.SMTP_SECURE, 'SMTP_SECURE', false);
+  const adminEmail = env.ADMIN_EMAIL?.trim() || 'mkjourneysofficial@gmail.com';
   const whatsappEnabled = readBoolean(env.WHATSAPP_ENABLED, 'WHATSAPP_ENABLED', false);
   const whatsappAccessToken = env.WHATSAPP_ACCESS_TOKEN || '';
   const whatsappPhoneNumberId = env.WHATSAPP_PHONE_NUMBER_ID?.trim() || '';
@@ -69,6 +78,14 @@ export function parseConfig(env = process.env) {
   const whatsappApiVersion = env.WHATSAPP_API_VERSION?.trim() || 'v27.0';
   const aadhaarEncryptionKey = env.AADHAAR_ENCRYPTION_KEY || '';
   const cookieName = env.SESSION_COOKIE_NAME || 'mk_session';
+  const passengerReservationSecret = env.PASSENGER_RESERVATION_SECRET?.trim() || '';
+
+  if (!passengerReservationSecret) {
+    invalidConfiguration('PASSENGER_RESERVATION_SECRET must be configured.');
+  }
+  if (passengerReservationSecret.length < 32) {
+    invalidConfiguration('PASSENGER_RESERVATION_SECRET must contain at least 32 characters.');
+  }
 
   if (!['development', 'test', 'production'].includes(nodeEnv)) {
     invalidConfiguration('NODE_ENV must be development, test, or production.');
@@ -90,26 +107,6 @@ export function parseConfig(env = process.env) {
     new Intl.DateTimeFormat('en-IN', { timeZone }).format(new Date());
   } catch {
     invalidConfiguration('APP_TIME_ZONE must be a valid IANA timezone.');
-  }
-
-  const databaseUrl = env.DATABASE_URL || '';
-  if (isProduction) {
-    if (!databaseUrl) invalidConfiguration('DATABASE_URL must be configured in production.');
-    let parsedDatabaseUrl;
-    try {
-      parsedDatabaseUrl = new URL(databaseUrl);
-    } catch {
-      invalidConfiguration('DATABASE_URL must be a valid PostgreSQL connection URL.');
-    }
-    if (!['postgres:', 'postgresql:'].includes(parsedDatabaseUrl.protocol)) {
-      invalidConfiguration('DATABASE_URL must use PostgreSQL in production.');
-    }
-    if (parsedDatabaseUrl.pathname.toLowerCase().includes('test')) {
-      invalidConfiguration('Production DATABASE_URL must not point to a test database.');
-    }
-    if (!['require', 'verify-ca', 'verify-full'].includes(parsedDatabaseUrl.searchParams.get('sslmode') || '')) {
-      invalidConfiguration('Production DATABASE_URL must require TLS with sslmode=require or stronger.');
-    }
   }
 
   const sessionSecure = readBoolean(env.SESSION_SECURE, 'SESSION_SECURE', isProduction);
@@ -185,7 +182,6 @@ export function parseConfig(env = process.env) {
   return {
     nodeEnv,
     port,
-    databaseUrl,
     webOrigins,
     publicAppUrl,
     timeZone,
@@ -201,6 +197,7 @@ export function parseConfig(env = process.env) {
     smtpUser,
     smtpPassword,
     mailFrom,
+    adminEmail,
     whatsappEnabled,
     whatsappAccessToken,
     whatsappPhoneNumberId,
@@ -210,7 +207,8 @@ export function parseConfig(env = process.env) {
     whatsappTemplateLanguage,
     whatsappAdminTo,
     whatsappApiVersion,
-    aadhaarEncryptionKey
+    aadhaarEncryptionKey,
+    passengerReservationSecret
   };
 }
 

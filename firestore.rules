@@ -1,0 +1,12 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // MK JOURNEYS Security Policy:
+    // All customer and administrative data operations are strictly mediated through authenticated backend Express APIs
+    // powered by Firebase Admin SDK. Direct client access is denied to guarantee transactional integrity,
+    // atomic seat locks, server-enforced business constraints, and prevent unauthorized client writes.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

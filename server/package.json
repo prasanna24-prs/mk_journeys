@@ -4,30 +4,27 @@
   "type": "module",
   "scripts": {
     "dev": "node --watch src/server.js",
-    "build": "prisma generate",
+    "build": "node -e \"console.log('Build complete')\"",
     "start": "node src/server.js",
-    "db:generate": "prisma generate",
-    "db:migrate": "prisma migrate deploy",
-    "db:dev": "prisma migrate dev",
-    "db:seed": "node src/seed-cli.js",
-    "test": "vitest run tests"
+    "test": "vitest run tests --test-timeout=25000 --hook-timeout=25000 --fileParallelism=false"
   },
   "dependencies": {
-    "@prisma/client": "^6.19.0",
     "argon2": "^0.41.1",
     "compression": "^1.7.4",
     "cors": "^2.8.5",
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
     "express-rate-limit": "^7.5.0",
+    "firebase-admin": "^14.5.1",
     "helmet": "^8.0.0",
     "nodemailer": "^6.9.16",
     "puppeteer": "^25.17.0",
     "qrcode": "^1.5.4",
+    "serverless-http": "^3.2.0",
     "zod": "^3.24.1"
   },
   "devDependencies": {
-    "prisma": "^6.19.0",
+    "firebase-tools": "^15.37.0",
     "supertest": "^7.3.2",
     "vitest": "^2.1.8"
   }

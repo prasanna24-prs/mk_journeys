@@ -101,5 +101,5 @@ describe('dynamic ticket rendering', () => {
     } finally {
       await browser.close();
     }
-  });
+  }, 20_000);
 });

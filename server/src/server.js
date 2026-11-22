@@ -1,35 +1,34 @@
 import { createServer } from 'node:http';
 import { app } from './app.js';
 import { ConfigurationError, config } from './config.js';
-import { prisma } from './db.js';
-import { seedInitialRecords } from './seed.js';
+import { firestore } from './firebase.js';
+import { CANONICAL_TRIP_ID } from './settingsSchema.js';
 import { startWhatsAppWorker } from './whatsapp.js';
 
 async function verifyProductionBootstrap() {
-  const [trip, administratorCount] = await Promise.all([
-    prisma.trip.findFirst({
-      orderBy: { createdAt: 'asc' },
-      select: { capacity: true, seats: { select: { number: true }, orderBy: { number: 'asc' } } }
-    }),
-    prisma.user.count({ where: { role: 'ADMIN', emailVerified: true } })
+  if (!firestore) {
+    throw new Error('Firestore is not initialized. Check Firebase Admin SDK credentials.');
+  }
+  const [adminSettingsSnap, tripSnap, seatsSnap, adminsSnap] = await Promise.all([
+    firestore.collection('settings').doc('admin').get(),
+    firestore.collection('trips').doc(CANONICAL_TRIP_ID).get(),
+    firestore.collection('trips').doc(CANONICAL_TRIP_ID).collection('seats').get(),
+    firestore.collection('admins').where('role', '==', 'ADMIN').where('active', '==', true).get()
   ]);
-  const hasExpectedSeats = Boolean(
-    trip &&
-    trip.capacity === 21 &&
-    trip.seats.length === 21 &&
-    trip.seats.every((seat, index) => seat.number === index + 1)
-  );
-  if (!hasExpectedSeats || administratorCount === 0) {
-    throw new Error('Production database bootstrap is incomplete. Apply migrations and run the database seed command.');
+
+  const hasSettings = adminSettingsSnap.exists;
+  const hasTrip = tripSnap.exists && tripSnap.data()?.capacity === 21;
+  const hasExpectedSeats = seatsSnap.size === 21;
+  const hasAdmin = !adminsSnap.empty;
+
+  if (!hasSettings || !hasTrip || !hasExpectedSeats || !hasAdmin) {
+    throw new Error('Production Firestore database bootstrap is incomplete. Run firestoreBootstrap.');
   }
 }
 
 async function start() {
-  await prisma.$connect();
   if (config.nodeEnv === 'production') {
     await verifyProductionBootstrap();
-  } else {
-    await seedInitialRecords();
   }
 
   const server = createServer(app);
@@ -55,7 +54,6 @@ async function start() {
       }
       void (async () => {
         await stopWhatsAppWorker();
-        await prisma.$disconnect();
       })().catch((disconnectError) => {
         const name = disconnectError instanceof Error ? disconnectError.name : 'UnknownError';
         console.error('API shutdown cleanup failed.', { name });
@@ -100,10 +98,6 @@ void start().catch(async (error) => {
     ...(code ? { code } : {}),
     ...(error instanceof ConfigurationError ? { message: error.message } : {})
   });
-  try {
-    await prisma.$disconnect();
-  } catch {
-    console.error('Database disconnect failed after startup error.');
-  }
+
   process.exitCode = 1;
 });

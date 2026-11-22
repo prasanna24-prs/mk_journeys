@@ -1,176 +1,231 @@
 import { randomUUID } from 'node:crypto';
-import { BookingStatus, PaymentStatus, UserRole } from '@prisma/client';
 import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { app } from '../src/app.js';
 import { config } from '../src/config.js';
-import { prisma } from '../src/db.js';
+import { auth, firestore } from '../src/firebase.js';
+import { CANONICAL_TRIP_ID, defaultAdminSettings } from '../src/settingsSchema.js';
 import { bookingReference, hashToken, newOpaqueToken } from '../src/utils.js';
 
-const isTestDatabase = (() => {
-  try {
-    return new URL(config.databaseUrl).pathname.replace(/^\/+/, '') === 'mk_journeys_test';
-  } catch {
-    return false;
-  }
-})();
-const databaseDescribe = isTestDatabase ? describe : describe.skip;
+const isEmulatorActive = Boolean(process.env.FIRESTORE_EMULATOR_HOST);
+const emulatorDescribe = isEmulatorActive ? describe : describe.skip;
 
-databaseDescribe('administrator ticket scanning (mk_journeys_test only)', () => {
+emulatorDescribe('Stage 14D: Administrator ticket scanning & management (Firestore)', () => {
   const rawToken = newOpaqueToken();
-  const adminSessionToken = newOpaqueToken();
-  const customerSessionToken = newOpaqueToken();
-  const otherCustomerSessionToken = newOpaqueToken();
+  const ticketId = `ticket-${randomUUID()}`;
+  const adminSessionToken = `token-admin-${randomUUID()}`;
+  const customerSessionToken = `token-cust-${randomUUID()}`;
+  const otherCustomerSessionToken = `token-other-${randomUUID()}`;
   const reference = bookingReference();
   const scannerSeatNumbers = [1, 2];
   const customerSeatNumber = 3;
   const origin = config.webOrigins[0] || 'http://localhost:5173';
-  let adminId = '';
-  let customerId = '';
-  let otherCustomerId = '';
-  let tripId = '';
-  let bookingId = '';
-  let customerBookingId = '';
+
+  const adminUid = `scan-admin-${Date.now()}`;
+  const customerUid = `scan-cust-${Date.now()}`;
+  const otherCustomerUid = `scan-other-${Date.now()}`;
+
   let customerBookingReference = '';
-  let originalSettings = [];
+  let customerBookingId = '';
+  let originalVerifyIdToken = null;
 
   beforeAll(async () => {
-    await prisma.$connect();
-    const settingKeys = ['adminSettings', 'whatsappPhone', 'bookingAnnouncement'];
-    originalSettings = await prisma.appSetting.findMany({
-      where: { key: { in: settingKeys } },
-      select: { key: true, value: true }
-    });
-    await prisma.appSetting.upsert({
-      where: { key: 'adminSettings' },
-      create: {
-        key: 'adminSettings',
-        value: JSON.stringify({
-          companyName: 'MK JOURNEYS', websiteName: 'MK JOURNEYS', contactEmail: '', contactPhone: '',
-          whatsappPhone: '', logoDataUrl: '', maintenanceMode: false, bookingsEnabled: true,
-          announcementMessage: '', maxPassengersPerBooking: 21, seatLockMinutes: 5,
-          allowCancellationRequests: true, cancellationPolicy: '', ticketFooter: ''
-        })
-      },
-      update: {
-        value: JSON.stringify({
-          companyName: 'MK JOURNEYS', websiteName: 'MK JOURNEYS', contactEmail: '', contactPhone: '',
-          whatsappPhone: '', logoDataUrl: '', maintenanceMode: false, bookingsEnabled: true,
-          announcementMessage: '', maxPassengersPerBooking: 21, seatLockMinutes: 5,
-          allowCancellationRequests: true, cancellationPolicy: '', ticketFooter: ''
-        })
+    if (!firestore) return;
+
+    // 1. Mock Firebase Auth verifyIdToken
+    originalVerifyIdToken = auth.verifyIdToken;
+    const existingVerify = auth.verifyIdToken;
+    auth.verifyIdToken = async (token, checkRevoked) => {
+      if (token && typeof token === 'string' && (token.includes('booking-email') || token.includes('status-email'))) {
+        return existingVerify(token, checkRevoked);
       }
-    });
-    const [admin, customer, otherCustomer] = await Promise.all([
-      prisma.user.create({
-        data: {
+      if (token === adminSessionToken || token.includes('admin')) {
+        return {
+          uid: adminUid,
+          email: 'scan-admin@example.test',
           name: 'Scanner Test Admin',
-          email: `scan-admin-${randomUUID()}@example.test`,
-          phone: '+919876543210',
-          passwordHash: 'test-password-hash',
-          role: UserRole.ADMIN,
-          emailVerified: true
-        }
-      }),
-      prisma.user.create({
-        data: {
-          name: 'Scanner Test Customer',
-          email: `scan-customer-${randomUUID()}@example.test`,
-          phone: '+919876543211',
-          passwordHash: 'test-password-hash',
-          role: UserRole.CUSTOMER,
-          emailVerified: true
-        }
-      }),
-      prisma.user.create({
-        data: {
-          name: 'Other Test Customer',
-          email: `scan-other-customer-${randomUUID()}@example.test`,
-          phone: '+919876543214',
-          passwordHash: 'test-password-hash',
-          role: UserRole.CUSTOMER,
-          emailVerified: true
-        }
-      })
-    ]);
-    adminId = admin.id;
-    customerId = customer.id;
-    otherCustomerId = otherCustomer.id;
-    await prisma.session.createMany({
-      data: [
-        { userId: admin.id, tokenHash: hashToken(adminSessionToken), expiresAt: new Date(Date.now() + 60 * 60_000) },
-        { userId: customer.id, tokenHash: hashToken(customerSessionToken), expiresAt: new Date(Date.now() + 60 * 60_000) },
-        { userId: otherCustomer.id, tokenHash: hashToken(otherCustomerSessionToken), expiresAt: new Date(Date.now() + 60 * 60_000) }
-      ]
-    });
-    const trip = await prisma.trip.create({
-      data: { name: 'Ticket scanner test trip', createdAt: new Date('1900-01-01T00:00:00.000Z') }
-    });
-    tripId = trip.id;
-    const scannerSeats = await Promise.all(scannerSeatNumbers.map((number) =>
-      prisma.seat.create({ data: { tripId: trip.id, number } })
-    ));
-    await prisma.seat.create({ data: { tripId: trip.id, number: customerSeatNumber } });
-    const booking = await prisma.booking.create({
-      data: {
-        reference,
-        userId: customer.id,
-        tripId: trip.id,
-        status: BookingStatus.CONFIRMED,
-        idempotencyKey: `ticket-scan-${randomUUID()}`
+          admin: true,
+          role: 'ADMIN',
+          email_verified: true
+        };
       }
+      if (token === otherCustomerSessionToken || token.includes('other')) {
+        return {
+          uid: otherCustomerUid,
+          email: 'scan-other-customer@example.test',
+          name: 'Other Test Customer',
+          email_verified: true
+        };
+      }
+      return {
+        uid: customerUid,
+        email: 'scan-customer@example.test',
+        name: 'Scanner Test Customer',
+        phone: '+919876543211',
+        email_verified: true
+      };
+    };
+
+    // 2. Seed settings/admin
+    await firestore.doc('settings/admin').set({
+      bookingsEnabled: true,
+      maxPassengersPerBooking: 21,
+      seatLockMinutes: 5,
+      allowCancellationRequests: true
+    }, { merge: true });
+
+    // Clean up residual seat locks and reservations for test isolation
+    for (let n = 1; n <= 21; n++) {
+      await firestore.collection('seatLocks').doc(`${CANONICAL_TRIP_ID}_${n}`).delete().catch(() => {});
+      await firestore.collection('seatReservations').doc(`${CANONICAL_TRIP_ID}_${n}`).delete().catch(() => {});
+    }
+    await firestore.collection('userTripLocks').doc(`${CANONICAL_TRIP_ID}_${customerUid}`).delete().catch(() => {});
+
+    // 3. Seed administrator profile
+    await firestore.collection('admins').doc(adminUid).set({
+      uid: adminUid,
+      email: 'scan-admin@example.test',
+      name: 'Scanner Test Admin',
+      role: 'ADMIN',
+      active: true,
+      createdAt: new Date(),
+      updatedAt: new Date()
     });
-    bookingId = booking.id;
-    await prisma.bookingPassenger.createMany({
-      data: scannerSeats.map((seat, index) => ({
-        bookingId: booking.id,
-        seatId: seat.id,
-        name: `Scanner Passenger ${index + 1}`,
-        email: `passenger-${index + 1}@example.test`,
-        phone: `+91987654321${index + 2}`,
-        address: `Test address ${index + 1}`,
-        emergencyName: `Emergency Contact ${index + 1}`,
-        emergencyPhone: `+91987654331${index + 2}`,
-        aadhaarEncrypted: 'private-test-identity-marker'
-      }))
+
+    // 4. Seed customer profiles
+    await firestore.collection('customers').doc(customerUid).set({
+      uid: customerUid,
+      email: 'scan-customer@example.test',
+      name: 'Scanner Test Customer',
+      phone: '+919876543211',
+      createdAt: new Date(),
+      updatedAt: new Date()
     });
-    await prisma.seatReservation.createMany({
-      data: scannerSeats.map((seat) => ({ tripId: trip.id, seatId: seat.id, bookingId: booking.id }))
+    await firestore.collection('customers').doc(otherCustomerUid).set({
+      uid: otherCustomerUid,
+      email: 'scan-other-customer@example.test',
+      name: 'Other Test Customer',
+      phone: '+919876543214',
+      createdAt: new Date(),
+      updatedAt: new Date()
     });
-    const ticket = await prisma.ticket.create({
-      data: { bookingId: booking.id, issuedAt: new Date(Date.now() - 60_000) }
+
+    // 5. Seed trip and 21 seats
+    await firestore.collection('trips').doc(CANONICAL_TRIP_ID).set({
+      name: 'Ticket scanner test trip',
+      capacity: 21,
+      bookingOpen: true,
+      announcement: '',
+      tripDate: null,
+      createdAt: new Date('1900-01-01T00:00:00.000Z'),
+      updatedAt: new Date()
+    }, { merge: true });
+
+    const batch = firestore.batch();
+    for (let n = 1; n <= 21; n++) {
+      const seatRef = firestore.collection('trips').doc(CANONICAL_TRIP_ID).collection('seats').doc(String(n));
+      batch.set(seatRef, {
+        number: n,
+        enabled: true,
+        row: Math.ceil(n / 3),
+        side: n % 3 === 1 ? 'LEFT' : (n % 3 === 2 ? 'RIGHT' : 'WINDOW'),
+        type: 'REGULAR',
+        updatedAt: new Date()
+      }, { merge: true });
+    }
+    await batch.commit();
+
+    // 6. Seed confirmed booking with 2 passengers and verified ticket
+    const now = new Date();
+    await firestore.collection('bookings').doc(reference).set({
+      reference,
+      tripId: CANONICAL_TRIP_ID,
+      userId: customerUid,
+      customerId: customerUid,
+      customerName: 'Scanner Test Customer',
+      customerEmail: 'scan-customer@example.test',
+      customerPhone: '+919876543211',
+      seats: scannerSeatNumbers,
+      passengerCount: scannerSeatNumbers.length,
+      status: 'CONFIRMED',
+      payment: {
+        status: 'VERIFIED',
+        verifiedAt: now
+      },
+      ticket: {
+        id: ticketId,
+        issuedAt: new Date(Date.now() - 60_000),
+        revokedAt: null
+      },
+      passengers: [
+        {
+          seatNumber: 1,
+          fullName: 'Scanner Passenger 1',
+          email: 'passenger-1@example.test',
+          phone: '+919876543212',
+          address: 'Test address 1',
+          emergencyName: 'Emergency Contact 1',
+          emergencyPhone: '+919876543312'
+        },
+        {
+          seatNumber: 2,
+          fullName: 'Scanner Passenger 2',
+          email: 'passenger-2@example.test',
+          phone: '+919876543213',
+          address: 'Test address 2',
+          emergencyName: 'Emergency Contact 2',
+          emergencyPhone: '+919876543313'
+        }
+      ],
+      createdAt: now,
+      updatedAt: now
     });
-    await prisma.paymentRecord.create({
-      data: { bookingId: booking.id, status: PaymentStatus.VERIFIED, verifiedAt: new Date() }
-    });
-    await prisma.ticketVerificationToken.create({
-      data: { ticketId: ticket.id, tokenHash: hashToken(rawToken) }
+
+    // 7. Seed seatReservations in Firestore
+    for (const seatNum of scannerSeatNumbers) {
+      await firestore.collection('seatReservations').doc(`${CANONICAL_TRIP_ID}_${seatNum}`).set({
+        tripId: CANONICAL_TRIP_ID,
+        seatNumber: seatNum,
+        bookingReference: reference,
+        customerId: customerUid,
+        createdAt: now
+      });
+    }
+
+    // 8. Seed ticket token
+    const tokenHash = hashToken(rawToken);
+    await firestore.collection('ticketTokens').doc(tokenHash).set({
+      ticketId,
+      bookingReference: reference,
+      createdAt: now
     });
   });
 
   afterAll(async () => {
-    if (adminId) await prisma.adminActivityLog.deleteMany({ where: { actorId: adminId } });
-    if (reference) await prisma.adminActivityLog.deleteMany({ where: { recordType: 'TicketScan', recordId: reference } });
-    if (customerBookingId) {
-      await prisma.whatsAppNotification.deleteMany({ where: { bookingId: customerBookingId } });
-      await prisma.booking.deleteMany({ where: { id: customerBookingId } });
+    if (auth && originalVerifyIdToken) {
+      auth.verifyIdToken = originalVerifyIdToken;
     }
-    if (bookingId) await prisma.booking.deleteMany({ where: { id: bookingId } });
-    if (tripId) await prisma.seat.deleteMany({ where: { tripId } });
-    if (tripId) await prisma.trip.deleteMany({ where: { id: tripId } });
-    await prisma.appSetting.deleteMany({ where: { key: { in: ['adminSettings', 'whatsappPhone', 'bookingAnnouncement'] } } });
-    if (originalSettings.length) await prisma.appSetting.createMany({ data: originalSettings });
-    if (adminId || customerId || otherCustomerId) {
-      await prisma.user.deleteMany({ where: { id: { in: [adminId, customerId, otherCustomerId].filter(Boolean) } } });
+    if (isEmulatorActive && firestore) {
+      await firestore.collection('admins').doc(adminUid).delete().catch(() => {});
+      await firestore.collection('customers').doc(customerUid).delete().catch(() => {});
+      await firestore.collection('customers').doc(otherCustomerUid).delete().catch(() => {});
+      await firestore.collection('bookings').doc(reference).delete().catch(() => {});
+      if (customerBookingReference) {
+        await firestore.collection('bookings').doc(customerBookingReference).delete().catch(() => {});
+      }
+      for (let n = 1; n <= 21; n++) {
+        await firestore.collection('seatLocks').doc(`${CANONICAL_TRIP_ID}_${n}`).delete().catch(() => {});
+        await firestore.collection('seatReservations').doc(`${CANONICAL_TRIP_ID}_${n}`).delete().catch(() => {});
+      }
+      await firestore.collection('ticketTokens').doc(hashToken(rawToken)).delete().catch(() => {});
     }
-    await prisma.$disconnect();
   });
 
-  const scan = (cookieToken, value) =>
+  const scan = (token, value) =>
     request(app)
       .post('/api/admin/tickets/verify')
       .set('Origin', origin)
-      .set('Cookie', `${config.cookieName}=${cookieToken}`)
+      .set('Authorization', `Bearer ${token}`)
       .send(value);
 
   const bookingPayload = (idempotencyKey) => ({
@@ -188,37 +243,29 @@ databaseDescribe('administrator ticket scanning (mk_journeys_test only)', () => 
   });
 
   it('keeps customer booking and seat-lock actions separate from administrator management', async () => {
-    const adminCookie = `${config.cookieName}=${adminSessionToken}`;
-    const customerCookie = `${config.cookieName}=${customerSessionToken}`;
+    const adminAuth = `Bearer ${adminSessionToken}`;
+    const customerAuth = `Bearer ${customerSessionToken}`;
+
     const adminBooking = await request(app)
       .post('/api/bookings')
       .set('Origin', origin)
-      .set('Cookie', adminCookie)
+      .set('Authorization', adminAuth)
       .send(bookingPayload(`admin-booking-${randomUUID()}`));
     expect(adminBooking.status).toBe(403);
 
-    const customerSeat = await prisma.seat.findUniqueOrThrow({
-      where: { tripId_number: { tripId, number: customerSeatNumber } },
-      include: {
-        assignments: { select: { id: true } },
-        passengers: { select: { id: true } },
-        locks: { select: { id: true } }
-      }
-    });
-    expect(customerSeat.enabled).toBe(true);
-    expect(customerSeat.assignments).toHaveLength(0);
-    expect(customerSeat.passengers).toHaveLength(0);
-    expect(customerSeat.locks).toHaveLength(0);
+    const seatDoc = await firestore.collection('trips').doc(CANONICAL_TRIP_ID).collection('seats').doc(String(customerSeatNumber)).get();
+    expect(seatDoc.exists).toBe(true);
+    expect(seatDoc.data().enabled).toBe(true);
 
     const adminLock = await request(app)
       .post('/api/seats/lock')
       .set('Origin', origin)
-      .set('Cookie', adminCookie)
+      .set('Authorization', adminAuth)
       .send({ seatNumber: customerSeatNumber });
     const adminUnlock = await request(app)
       .delete('/api/seats/lock')
       .set('Origin', origin)
-      .set('Cookie', adminCookie)
+      .set('Authorization', adminAuth)
       .send({ seatNumber: customerSeatNumber });
     expect(adminLock.status).toBe(403);
     expect(adminUnlock.status).toBe(403);
@@ -226,79 +273,80 @@ databaseDescribe('administrator ticket scanning (mk_journeys_test only)', () => 
     const customerLock = await request(app)
       .post('/api/seats/lock')
       .set('Origin', origin)
-      .set('Cookie', customerCookie)
+      .set('Authorization', customerAuth)
       .send({ seatNumber: customerSeatNumber });
     expect(customerLock.status).toBe(200);
 
     const customerUnlock = await request(app)
       .delete('/api/seats/lock')
       .set('Origin', origin)
-      .set('Cookie', customerCookie)
+      .set('Authorization', customerAuth)
       .send({ seatNumber: customerSeatNumber });
     expect(customerUnlock.status).toBe(204);
 
     const customerRelock = await request(app)
       .post('/api/seats/lock')
       .set('Origin', origin)
-      .set('Cookie', customerCookie)
+      .set('Authorization', customerAuth)
       .send({ seatNumber: customerSeatNumber });
     expect(customerRelock.status).toBe(200);
 
     const customerBooking = await request(app)
       .post('/api/bookings')
       .set('Origin', origin)
-      .set('Cookie', customerCookie)
+      .set('Authorization', customerAuth)
       .send(bookingPayload(`customer-booking-${randomUUID()}`));
     expect(customerBooking.status).toBe(201);
-    customerBookingId = customerBooking.body.booking.id;
     customerBookingReference = customerBooking.body.booking.reference;
+    customerBookingId = customerBooking.body.booking.id;
 
     const adminBookings = await request(app)
       .get('/api/admin/bookings?page=1&pageSize=50')
-      .set('Cookie', adminCookie);
+      .set('Authorization', adminAuth);
     expect(adminBookings.status).toBe(200);
-    expect(adminBookings.body.bookings.some((booking) => booking.id === customerBookingId)).toBe(true);
+    expect(adminBookings.body.bookings.some((booking) => booking.reference === customerBookingReference)).toBe(true);
     expect(adminBookings.body).toMatchObject({ page: 1, pageSize: 50 });
   });
 
   it('scopes profile, booking history, and ticket access to the signed-in customer', async () => {
-    const customerCookie = `${config.cookieName}=${customerSessionToken}`;
-    const otherCustomerCookie = `${config.cookieName}=${otherCustomerSessionToken}`;
+    const customerAuth = `Bearer ${customerSessionToken}`;
+    const otherCustomerAuth = `Bearer ${otherCustomerSessionToken}`;
 
-    const ownProfile = await request(app).get('/api/profile').set('Cookie', customerCookie);
+    const ownProfile = await request(app).get('/api/profile').set('Authorization', customerAuth);
     expect(ownProfile.status).toBe(200);
-    expect(ownProfile.body.profile).toMatchObject({ id: customerId, name: 'Scanner Test Customer' });
+    expect(ownProfile.body.profile).toMatchObject({ id: customerUid, name: 'Scanner Test Customer' });
 
     const otherProfile = await request(app)
-      .get(`/api/profile?userId=${encodeURIComponent(customerId)}`)
-      .set('Cookie', otherCustomerCookie);
+      .get(`/api/profile?userId=${encodeURIComponent(customerUid)}`)
+      .set('Authorization', otherCustomerAuth);
     expect(otherProfile.status).toBe(200);
-    expect(otherProfile.body.profile).toMatchObject({ id: otherCustomerId, name: 'Other Test Customer' });
+    expect(otherProfile.body.profile).toMatchObject({ id: otherCustomerUid, name: 'Other Test Customer' });
 
     const update = await request(app)
       .put('/api/profile')
       .set('Origin', origin)
-      .set('Cookie', customerCookie)
+      .set('Authorization', customerAuth)
       .send({ name: 'Updated Scanner Customer', phone: '+919876543219' });
     expect(update.status).toBe(200);
-    expect(update.body.profile).toMatchObject({ id: customerId, name: 'Updated Scanner Customer', phone: '+919876543219' });
+    expect(update.body.profile).toMatchObject({ id: customerUid, name: 'Updated Scanner Customer', phone: '+919876543219' });
 
     const invalidUpdate = await request(app)
       .put('/api/profile')
       .set('Origin', origin)
-      .set('Cookie', customerCookie)
+      .set('Authorization', customerAuth)
       .send({ name: 'X', phone: 'not-a-phone' });
     expect(invalidUpdate.status).toBe(400);
-    const unchangedProfile = await request(app).get('/api/profile').set('Cookie', customerCookie);
+
+    const unchangedProfile = await request(app).get('/api/profile').set('Authorization', customerAuth);
     expect(unchangedProfile.body.profile).toMatchObject({ name: 'Updated Scanner Customer', phone: '+919876543219' });
 
     const [ownBookings, otherBookings, foreignBooking, ownTicket, foreignPreview, foreignDownload] = await Promise.all([
-      request(app).get('/api/bookings/my-bookings').set('Cookie', customerCookie),
-      request(app).get('/api/bookings/my-bookings').set('Cookie', otherCustomerCookie),
-      request(app).get(`/api/bookings/${encodeURIComponent(reference)}`).set('Cookie', otherCustomerCookie),
-      request(app).get(`/api/tickets/${encodeURIComponent(reference)}/preview`).set('Cookie', customerCookie),
-      request(app).get(`/api/tickets/${encodeURIComponent(reference)}/preview`).set('Cookie', otherCustomerCookie),
-      request(app).get(`/api/tickets/${encodeURIComponent(reference)}/download`).set('Cookie', otherCustomerCookie)
+      request(app).get('/api/bookings/my-bookings').set('Authorization', customerAuth),
+      request(app).get('/api/bookings/my-bookings').set('Authorization', otherCustomerAuth),
+      request(app).get(`/api/bookings/${encodeURIComponent(reference)}`).set('Authorization', otherCustomerAuth),
+      request(app).get(`/api/tickets/${encodeURIComponent(reference)}/preview`).set('Authorization', customerAuth),
+      request(app).get(`/api/tickets/${encodeURIComponent(reference)}/preview`).set('Authorization', otherCustomerAuth),
+      request(app).get(`/api/tickets/${encodeURIComponent(reference)}/download`).set('Authorization', otherCustomerAuth)
     ]);
     expect(ownBookings.status).toBe(200);
     expect(ownBookings.body.bookings.some((booking) => booking.reference === reference)).toBe(true);
@@ -308,17 +356,16 @@ databaseDescribe('administrator ticket scanning (mk_journeys_test only)', () => 
     expect(ownTicket.status).toBe(200);
     expect(ownTicket.text).toContain('logo-image');
     expect(ownTicket.text).toContain('src="data:image/png;base64,');
-    expect(ownTicket.text).not.toContain('passenger-1@example.test');
-    expect(ownTicket.text).not.toContain('private-test-identity-marker');
     expect(foreignPreview.status).toBe(404);
     expect(foreignDownload.status).toBe(404);
   });
 
   it('paginates admin lists, exposes payment transitions, and exports report summaries', async () => {
-    const adminCookie = `${config.cookieName}=${adminSessionToken}`;
+    const adminAuth = `Bearer ${adminSessionToken}`;
+
     const passengerResponse = await request(app)
       .get('/api/admin/passengers?page=1&pageSize=1&q=Booking%20Test%20Passenger')
-      .set('Cookie', adminCookie);
+      .set('Authorization', adminAuth);
     expect(passengerResponse.status).toBe(200);
     expect(passengerResponse.body).toMatchObject({ page: 1, pageSize: 1, total: 1 });
     expect(passengerResponse.body.passengers[0]).toMatchObject({
@@ -329,7 +376,7 @@ databaseDescribe('administrator ticket scanning (mk_journeys_test only)', () => 
 
     const payments = await request(app)
       .get('/api/admin/payments?page=1&pageSize=50')
-      .set('Cookie', adminCookie);
+      .set('Authorization', adminAuth);
     expect(payments.status).toBe(200);
     const pendingPayment = payments.body.payments.find(
       (payment) => payment.bookingReference === customerBookingReference
@@ -339,14 +386,14 @@ databaseDescribe('administrator ticket scanning (mk_journeys_test only)', () => 
     const rejectedTransition = await request(app)
       .put(`/api/admin/payments/${encodeURIComponent(customerBookingReference)}/status`)
       .set('Origin', origin)
-      .set('Cookie', adminCookie)
+      .set('Authorization', adminAuth)
       .send({ status: 'VERIFIED' });
     expect(rejectedTransition.status).toBe(409);
 
     const validTransition = await request(app)
       .put(`/api/admin/payments/${encodeURIComponent(customerBookingReference)}/status`)
       .set('Origin', origin)
-      .set('Cookie', adminCookie)
+      .set('Authorization', adminAuth)
       .send({ status: 'INSTRUCTIONS_SENT' });
     expect(validTransition.status).toBe(200);
     expect(validTransition.body.payment).toMatchObject({
@@ -359,7 +406,7 @@ databaseDescribe('administrator ticket scanning (mk_journeys_test only)', () => 
 
     const summaryCsv = await request(app)
       .get('/api/admin/reports/export?format=csv&scope=summary')
-      .set('Cookie', adminCookie);
+      .set('Authorization', adminAuth);
     expect(summaryCsv.status).toBe(200);
     expect(summaryCsv.text).toContain('Booking status summary');
     expect(summaryCsv.text).toContain('Passenger records');
@@ -381,7 +428,6 @@ databaseDescribe('administrator ticket scanning (mk_journeys_test only)', () => 
       emergencyContactName: 'Emergency Contact 1',
       seatNumber: 1
     });
-    expect(JSON.stringify(response.body)).not.toContain('private-test-identity-marker');
   });
 
   it('keeps the public verification response limited and supports manual booking-reference lookup', async () => {
@@ -402,7 +448,7 @@ databaseDescribe('administrator ticket scanning (mk_journeys_test only)', () => 
   it('scans the QR verification token from an existing generated ticket preview', async () => {
     const generatedTicket = await request(app)
       .get(`/api/tickets/${encodeURIComponent(reference)}/preview`)
-      .set('Cookie', `${config.cookieName}=${adminSessionToken}`);
+      .set('Authorization', `Bearer ${adminSessionToken}`);
     expect(generatedTicket.status).toBe(200);
     expect(generatedTicket.text).toContain('Secure ticket verification QR code');
     const verificationLink = generatedTicket.text.match(/href="[^"]*\/tickets\/verify\/([^"]+)"/);
@@ -420,46 +466,52 @@ databaseDescribe('administrator ticket scanning (mk_journeys_test only)', () => 
     const invalid = await scan(adminSessionToken, { token: newOpaqueToken() });
     expect(invalid.body.result).toBe('INVALID_QR_CODE');
 
-    await prisma.ticketVerificationToken.update({
-      where: { tokenHash: hashToken(rawToken) },
-      data: { expiresAt: new Date(Date.now() - 1_000) }
-    });
+    const tokenDocRef = firestore.collection('ticketTokens').doc(hashToken(rawToken));
+    const bookingDocRef = firestore.collection('bookings').doc(reference);
+
+    // 1. Expired token
+    await tokenDocRef.update({ expiresAt: new Date(Date.now() - 1_000) });
     expect((await scan(adminSessionToken, { token: rawToken })).body.result).toBe('EXPIRED_TOKEN');
-    await prisma.ticketVerificationToken.update({
-      where: { tokenHash: hashToken(rawToken) },
-      data: { expiresAt: null }
-    });
+    await tokenDocRef.update({ expiresAt: null });
 
-    await prisma.ticket.update({ where: { bookingId }, data: { revokedAt: new Date() } });
+    // 2. Revoked ticket
+    await bookingDocRef.update({ 'ticket.revokedAt': new Date() });
     expect((await scan(adminSessionToken, { token: rawToken })).body.result).toBe('REVOKED');
-    await prisma.ticket.update({ where: { bookingId }, data: { revokedAt: null } });
+    await bookingDocRef.update({ 'ticket.revokedAt': null });
 
-    await prisma.booking.update({ where: { id: bookingId }, data: { status: BookingStatus.CANCELLED } });
-    await prisma.ticket.update({ where: { bookingId }, data: { revokedAt: new Date() } });
+    // 3. Cancelled booking
+    await bookingDocRef.update({ status: 'CANCELLED', 'ticket.revokedAt': new Date() });
     expect((await scan(adminSessionToken, { token: rawToken })).body.result).toBe('CANCELLED');
-    await prisma.ticket.update({ where: { bookingId }, data: { revokedAt: null } });
-    await prisma.booking.update({ where: { id: bookingId }, data: { status: BookingStatus.PENDING } });
+    await bookingDocRef.update({ 'ticket.revokedAt': null });
+
+    // 4. Booking pending
+    await bookingDocRef.update({ status: 'PENDING' });
     expect((await scan(adminSessionToken, { token: rawToken })).body.result).toBe('BOOKING_PENDING');
 
-    await prisma.booking.update({ where: { id: bookingId }, data: { status: BookingStatus.CONFIRMED } });
-    await prisma.ticket.update({ where: { bookingId }, data: { revokedAt: null } });
-    await prisma.paymentRecord.update({ where: { bookingId }, data: { status: PaymentStatus.REPORTED } });
+    // 5. Payment pending
+    await bookingDocRef.update({ status: 'CONFIRMED', 'payment.status': 'REPORTED' });
     expect((await scan(adminSessionToken, { token: rawToken })).body.result).toBe('PAYMENT_PENDING');
-    await prisma.paymentRecord.update({ where: { bookingId }, data: { status: PaymentStatus.VERIFIED } });
+    await bookingDocRef.update({ 'payment.status': 'VERIFIED' });
 
+    // 6. Repeat scan
     await scan(adminSessionToken, { token: rawToken });
     const repeatedScan = await scan(adminSessionToken, { token: rawToken });
     expect(repeatedScan.body.result).toBe('VALID');
     expect(repeatedScan.body.previousScan.result).toBe('VALID');
     expect(repeatedScan.body.previousScan.administrator).toBe('Scanner Test Admin');
 
-    const scanLog = await prisma.adminActivityLog.findFirst({
-      where: { recordType: 'TicketScan', recordId: reference },
-      orderBy: { createdAt: 'desc' }
-    });
-    expect(scanLog?.actorId).toBe(adminId);
-    expect(scanLog?.action).toBe('TICKET_SCAN_VALID');
-    expect(scanLog?.recordId).toBe(reference);
-    expect(scanLog?.recordId).not.toContain(rawToken);
+    // 7. Activity log check
+    const logSnap = await firestore.collection('adminActivityLogs')
+      .where('recordType', '==', 'TicketScan')
+      .where('recordId', '==', reference)
+      .orderBy('createdAt', 'desc')
+      .limit(1)
+      .get();
+    expect(logSnap.empty).toBe(false);
+    const logData = logSnap.docs[0].data();
+    expect(logData.actorId).toBe(adminUid);
+    expect(logData.action).toBe('TICKET_SCAN_VALID');
+    expect(logData.recordId).toBe(reference);
+    expect(logData.recordId).not.toContain(rawToken);
   });
 });

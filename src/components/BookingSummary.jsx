@@ -83,7 +83,7 @@ export const BookingSummary = ({
       <div className="summary-card-content">
         <div className="summary-header">
           <div className="trip-badge-chip">MK JOURNEYS · STRANGERS TRIP</div>
-          <h2 className="trip-title-heading">Your seat request</h2>
+          <h2 className="trip-title-heading">Book Your Seat</h2>
           <p className="summary-description">
             Select seats to request. Our team will review availability and follow up with trip information.
           </p>

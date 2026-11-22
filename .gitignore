@@ -9,3 +9,7 @@ server/.env
 server/.env.*
 !server/.env.example
 *.log
+*service*account*.json
+*firebase*adminsdk*.json
+scratch/
+FINAL_MK_JOURNEYS_COMPLETION_REPORT.md

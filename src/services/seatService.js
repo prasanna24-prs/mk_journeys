@@ -1,4 +1,4 @@
-import { apiUrl } from './api';
+import { apiUrl, getCustomerAuthHeaders } from './api';
 
 const seatCoordinates = [
   [24.6, 33.9], [37.1, 33.9], [63.4, 33.9], [76, 33.9],
@@ -33,10 +33,11 @@ export const SEAT_LAYOUT = seatCoordinates.map(([x, y], index) => {
 });
 
 async function request(path, init) {
+  const authHeaders = await getCustomerAuthHeaders();
   const response = await fetch(apiUrl(path), {
     ...init,
     credentials: 'include',
-    headers: { 'Content-Type': 'application/json', ...init?.headers }
+    headers: { 'Content-Type': 'application/json', ...authHeaders, ...init?.headers }
   });
   if (response.status === 204) return undefined;
   const contentType = response.headers.get('content-type') || '';

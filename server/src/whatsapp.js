@@ -1,16 +1,34 @@
-import { createHmac, timingSafeEqual } from 'node:crypto';
-import {
-  WhatsAppNotificationEvent,
-  WhatsAppNotificationStatus,
-  WhatsAppRecipientType
-} from '@prisma/client';
+import { createHmac, timingSafeEqual, randomUUID } from 'node:crypto';
+import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { config, hasWhatsAppConfiguration } from './config.js';
-import { prisma } from './db.js';
+import { firestore } from './firebase.js';
 
-const maxAttempts = 5;
-const leaseDurationMs = 5 * 60 * 1000;
+export const WhatsAppNotificationStatus = Object.freeze({
+  QUEUED: 'QUEUED',
+  SENDING: 'SENDING',
+  SENT: 'SENT',
+  DELIVERED: 'DELIVERED',
+  READ: 'READ',
+  FAILED: 'FAILED',
+  RETRY: 'RETRY'
+});
 
-class CloudApiError extends Error {
+export const WhatsAppRecipientType = Object.freeze({
+  CUSTOMER: 'CUSTOMER',
+  ADMIN: 'ADMIN'
+});
+
+export const WhatsAppNotificationEvent = Object.freeze({
+  BOOKING_PENDING: 'BOOKING_PENDING',
+  BOOKING_STATUS: 'BOOKING_STATUS',
+  PAYMENT_STATUS: 'PAYMENT_STATUS',
+  TICKET_ISSUED: 'TICKET_ISSUED'
+});
+
+export const maxAttempts = 5;
+export const leaseDurationMs = 5 * 60 * 1000;
+
+export class CloudApiError extends Error {
   constructor(message, retryable, errorCode) {
     super(message);
     this.retryable = retryable;
@@ -18,35 +36,99 @@ class CloudApiError extends Error {
   }
 }
 
-export async function enqueueWhatsAppNotification(tx, input) {
-  if (config.nodeEnv !== 'production' || !hasWhatsAppConfiguration) return;
-  await tx.whatsAppNotification.create({
-    data: {
-      bookingId: input.bookingId,
-      recipientType: input.recipientType,
-      ...(input.recipientUserId ? { recipientUserId: input.recipientUserId } : {}),
-      event: input.event,
-      eventValue: input.eventValue,
-      dedupeKey: input.dedupeKey
-    }
-  });
+function normalizeDate(val) {
+  if (!val) return null;
+  if (typeof val.toDate === 'function') return val.toDate();
+  if (val instanceof Date) return val;
+  if (typeof val === 'string' || typeof val === 'number') {
+    const d = new Date(val);
+    return isNaN(d.getTime()) ? null : d;
+  }
+  return null;
 }
 
 function eventLabel(event) {
   switch (event) {
+    case 'BOOKING_REQUESTED':
     case WhatsAppNotificationEvent.BOOKING_REQUESTED:
       return 'New booking request';
+    case 'BOOKING_STATUS':
     case WhatsAppNotificationEvent.BOOKING_STATUS:
       return 'Booking update';
+    case 'PAYMENT_STATUS':
     case WhatsAppNotificationEvent.PAYMENT_STATUS:
       return 'Payment update';
+    case 'TICKET_ISSUED':
     case WhatsAppNotificationEvent.TICKET_ISSUED:
       return 'Digital ticket issued';
+    default:
+      return String(event || 'Notification');
   }
 }
 
-function recordErrorCode(error) {
+export function recordErrorCode(error) {
   return error instanceof CloudApiError ? error.errorCode : 'network_error';
+}
+
+/**
+ * Enqueues a WhatsApp notification into Firestore.
+ *
+ * @param {object} inputOrTx
+ * @param {object} [maybeInput]
+ * @returns {Promise<string|null>}
+ */
+export async function enqueueWhatsAppNotification(inputOrTx, maybeInput) {
+  const input = maybeInput || inputOrTx;
+  if (!input || !input.event) return null;
+
+  const db = firestore;
+  const dedupeKey = input.dedupeKey || `dedupe:${Date.now()}:${randomUUID()}`;
+  const notifId = input.id || randomUUID();
+
+  if (db) {
+    try {
+      // Idempotency: verify if dedupeKey already exists
+      const existingSnap = await db.collection('whatsappNotifications')
+        .where('dedupeKey', '==', dedupeKey)
+        .limit(1)
+        .get();
+
+      if (!existingSnap.empty) {
+        return existingSnap.docs[0].id;
+      }
+
+      const docRef = db.collection('whatsappNotifications').doc(notifId);
+      const rawPhone = input.phone || '';
+      const phone = String(rawPhone).replace(/\D/g, '');
+
+      await docRef.set({
+        id: notifId,
+        bookingReference: input.bookingReference || null,
+        recipientType: input.recipientType || 'CUSTOMER',
+        recipientUserId: input.recipientUserId || null,
+        phone,
+        event: input.event,
+        eventValue: input.eventValue || null,
+        dedupeKey,
+        status: 'QUEUED',
+        attempts: 0,
+        maxAttempts,
+        nextAttemptAt: FieldValue.serverTimestamp(),
+        sentAt: null,
+        deliveredAt: null,
+        readAt: null,
+        failedAt: null,
+        lastErrorCode: null,
+        providerMessageId: null,
+        createdAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp()
+      });
+    } catch (err) {
+      console.error('Failed to enqueue WhatsApp notification in Firestore:', err?.message || err);
+    }
+  }
+
+  return notifId;
 }
 
 export async function sendApprovedTemplate(notificationId, to, event, reference, value) {
@@ -101,145 +183,170 @@ export async function sendApprovedTemplate(notificationId, to, event, reference,
   return messageId;
 }
 
-export async function processWhatsAppQueueOnce() {
-  if (config.nodeEnv !== 'production' || !hasWhatsAppConfiguration) return false;
-  const now = new Date();
-  const notification = await prisma.whatsAppNotification.findFirst({
-    where: {
-      nextAttemptAt: { lte: now },
-      OR: [
-        {
-          status: { in: [WhatsAppNotificationStatus.QUEUED, WhatsAppNotificationStatus.RETRY] },
-          attempts: { lt: maxAttempts }
-        },
-        { status: WhatsAppNotificationStatus.SENDING }
-      ]
-    },
-    orderBy: [{ nextAttemptAt: 'asc' }, { createdAt: 'asc' }],
-    include: {
-      booking: { include: { user: { select: { phone: true } } } },
-      recipient: { select: { phone: true } }
-    }
-  });
-  if (!notification) return false;
-  if (notification.status === WhatsAppNotificationStatus.SENDING) {
-    await prisma.whatsAppNotification.updateMany({
-      where: { id: notification.id, status: WhatsAppNotificationStatus.SENDING, attempts: notification.attempts },
-      data: {
-        status: WhatsAppNotificationStatus.FAILED,
-        failedAt: new Date(),
-        lastErrorCode: 'delivery_outcome_unknown'
-      }
-    });
-    return true;
+/**
+ * Processes a single pending WhatsApp notification from the Firestore queue with atomic claiming.
+ *
+ * @param {object} [options]
+ * @param {import('firebase-admin/firestore').Firestore} [options.dbInstance]
+ * @param {boolean} [options.forceWorker=false] Allows executing queue in test mode
+ * @returns {Promise<boolean>}
+ */
+export async function processWhatsAppQueueOnce({ dbInstance = null, forceWorker = false, notificationId = null } = {}) {
+  if ((config.nodeEnv !== 'production' && !forceWorker) || (!hasWhatsAppConfiguration && !forceWorker)) {
+    return false;
   }
 
-  const claimed = await prisma.whatsAppNotification.updateMany({
-    where: { id: notification.id, status: notification.status, attempts: notification.attempts },
-    data: {
-      status: WhatsAppNotificationStatus.SENDING,
-      attempts: { increment: 1 },
-      nextAttemptAt: new Date(now.getTime() + leaseDurationMs)
-    }
-  });
-  if (!claimed.count) return true;
+  const db = dbInstance || firestore;
+  if (!db) return false;
 
-  const attempts = notification.attempts + 1;
+  const now = new Date();
+
+  // 1. Query candidates from Firestore
+  let candidatesSnap;
   try {
-    if (!notification.booking) throw new CloudApiError('Booking is no longer available.', false, 'booking_missing');
-    const to = notification.recipientType === WhatsAppRecipientType.ADMIN
+    if (notificationId) {
+      const singleDoc = await db.collection('whatsappNotifications').doc(notificationId).get();
+      candidatesSnap = { docs: singleDoc.exists ? [singleDoc] : [] };
+    } else {
+      candidatesSnap = await db.collection('whatsappNotifications')
+        .where('status', 'in', ['QUEUED', 'PENDING', 'RETRY', 'SENDING', 'PROCESSING'])
+        .get();
+    }
+  } catch (err) {
+    console.error('Error fetching WhatsApp queue candidates from Firestore:', err?.message || err);
+    return false;
+  }
+
+  const candidateDocs = candidatesSnap.docs.filter((doc) => {
+    const d = doc.data();
+    const nextAttempt = normalizeDate(d.nextAttemptAt) || new Date(0);
+    const isStale = (d.status === 'SENDING' || d.status === 'PROCESSING') && nextAttempt <= now;
+    const isReady = (d.status === 'QUEUED' || d.status === 'PENDING' || d.status === 'RETRY') && nextAttempt <= now && (d.attempts || 0) < maxAttempts;
+    return isStale || isReady;
+  });
+
+  if (candidateDocs.length === 0) {
+    return false;
+  }
+
+  const targetDoc = candidateDocs[0];
+  const targetRef = targetDoc.ref;
+  let claimed = null;
+
+  // Atomic claim inside Firestore transaction
+  await db.runTransaction(async (transaction) => {
+    const snap = await transaction.get(targetRef);
+    if (!snap.exists) return;
+    const d = snap.data();
+    const nextAttempt = normalizeDate(d.nextAttemptAt) || new Date(0);
+    const isStale = (d.status === 'SENDING' || d.status === 'PROCESSING') && nextAttempt <= now;
+    const isReady = (d.status === 'QUEUED' || d.status === 'PENDING' || d.status === 'RETRY') && nextAttempt <= now && (d.attempts || 0) < maxAttempts;
+
+    if (!isStale && !isReady) {
+      return; // Already claimed or not claimable
+    }
+
+    const currentAttempts = Number(d.attempts) || 0;
+    const newAttempts = currentAttempts + 1;
+    const leaseExpires = new Date(now.getTime() + leaseDurationMs);
+
+    transaction.update(targetRef, {
+      status: 'SENDING',
+      attempts: newAttempts,
+      nextAttemptAt: Timestamp.fromDate(leaseExpires),
+      updatedAt: FieldValue.serverTimestamp()
+    });
+
+    claimed = {
+      id: snap.id,
+      ...d,
+      attempts: newAttempts
+    };
+  });
+
+  if (!claimed) {
+    return true; // Contested or already claimed
+  }
+
+  const attempts = claimed.attempts;
+
+  try {
+    // If WhatsApp credentials are missing, mark as FAILED with missing integration error
+    if (!hasWhatsAppConfiguration && !forceWorker) {
+      throw new CloudApiError('WhatsApp Cloud API integration is not configured.', false, 'provider_not_configured');
+    }
+
+    const rawTo = claimed.recipientType === 'ADMIN'
       ? config.whatsappAdminTo
-      : notification.recipient?.phone.replace(/\D/g, '') || '';
+      : (claimed.phone ? String(claimed.phone).replace(/\D/g, '') : '');
+    const to = rawTo.replace(/\D/g, '');
+
     if (!/^[1-9]\d{6,14}$/.test(to)) {
       throw new CloudApiError('Recipient phone number is unavailable or invalid.', false, 'recipient_invalid');
     }
-    const value = notification.eventValue || notification.booking.status;
+
+    const value = claimed.eventValue || 'Update';
     const messageId = await sendApprovedTemplate(
-      notification.id,
+      claimed.id,
       to,
-      notification.event,
-      notification.booking.reference,
+      claimed.event,
+      claimed.bookingReference || 'MK-JOURNEYS',
       value
     );
-    await prisma.whatsAppNotification.updateMany({
-      where: {
-        id: notification.id,
-        status: WhatsAppNotificationStatus.SENDING,
-        attempts
-      },
-      data: {
-        status: WhatsAppNotificationStatus.SENT,
-        providerMessageId: messageId,
-        sentAt: new Date(),
-        failedAt: null,
-        lastErrorCode: null
-      }
+
+    await targetRef.update({
+      status: 'SENT',
+      providerMessageId: messageId,
+      sentAt: FieldValue.serverTimestamp(),
+      failedAt: null,
+      lastErrorCode: null,
+      updatedAt: FieldValue.serverTimestamp()
     });
   } catch (error) {
     const retryable = error instanceof CloudApiError && error.retryable;
     const failed = !retryable || attempts >= maxAttempts;
     const delayMs = Math.min(15 * 60 * 1000, 30 * 1000 * (2 ** (attempts - 1)));
-    await prisma.whatsAppNotification.updateMany({
-      where: { id: notification.id, status: WhatsAppNotificationStatus.SENDING },
-      data: {
-        status: failed ? WhatsAppNotificationStatus.FAILED : WhatsAppNotificationStatus.RETRY,
-        nextAttemptAt: new Date(Date.now() + delayMs),
-        failedAt: failed ? new Date() : null,
-        lastErrorCode: recordErrorCode(error)
-      }
+    const errorCode = recordErrorCode(error);
+
+    await targetRef.update({
+      status: failed ? 'FAILED' : 'RETRY',
+      nextAttemptAt: Timestamp.fromDate(new Date(Date.now() + delayMs)),
+      failedAt: failed ? FieldValue.serverTimestamp() : null,
+      lastErrorCode: errorCode,
+      updatedAt: FieldValue.serverTimestamp()
     });
+
     console.error('WhatsApp notification attempt failed.', {
-      notificationId: notification.id,
+      notificationId: claimed.id,
       attempt: attempts,
-      status: failed ? 'failed' : 'retry'
+      status: failed ? 'failed' : 'retry',
+      error: errorCode
     });
   }
+
   return true;
 }
 
-function statusFromProvider(value) {
+export function statusFromProvider(value) {
   switch (value) {
-    case 'sent': return WhatsAppNotificationStatus.SENT;
-    case 'delivered': return WhatsAppNotificationStatus.DELIVERED;
-    case 'read': return WhatsAppNotificationStatus.READ;
-    case 'failed': return WhatsAppNotificationStatus.FAILED;
+    case 'sent': return 'SENT';
+    case 'delivered': return 'DELIVERED';
+    case 'read': return 'READ';
+    case 'failed': return 'FAILED';
     default: return null;
   }
 }
 
-function allowedPreviousStatuses(status) {
+export function allowedPreviousStatuses(status) {
   switch (status) {
-    case WhatsAppNotificationStatus.SENT:
-      return [
-        WhatsAppNotificationStatus.QUEUED,
-        WhatsAppNotificationStatus.SENDING,
-        WhatsAppNotificationStatus.RETRY,
-        WhatsAppNotificationStatus.FAILED
-      ];
-    case WhatsAppNotificationStatus.DELIVERED:
-      return [
-        WhatsAppNotificationStatus.SENT,
-        WhatsAppNotificationStatus.QUEUED,
-        WhatsAppNotificationStatus.SENDING,
-        WhatsAppNotificationStatus.RETRY,
-        WhatsAppNotificationStatus.FAILED
-      ];
-    case WhatsAppNotificationStatus.READ:
-      return [
-        WhatsAppNotificationStatus.SENT,
-        WhatsAppNotificationStatus.DELIVERED,
-        WhatsAppNotificationStatus.QUEUED,
-        WhatsAppNotificationStatus.SENDING,
-        WhatsAppNotificationStatus.RETRY,
-        WhatsAppNotificationStatus.FAILED
-      ];
-    case WhatsAppNotificationStatus.FAILED:
-      return [
-        WhatsAppNotificationStatus.QUEUED,
-        WhatsAppNotificationStatus.SENDING,
-        WhatsAppNotificationStatus.RETRY,
-        WhatsAppNotificationStatus.SENT
-      ];
+    case 'SENT':
+      return ['QUEUED', 'PENDING', 'SENDING', 'PROCESSING', 'RETRY', 'FAILED'];
+    case 'DELIVERED':
+      return ['SENT', 'QUEUED', 'PENDING', 'SENDING', 'PROCESSING', 'RETRY', 'FAILED'];
+    case 'READ':
+      return ['SENT', 'DELIVERED', 'QUEUED', 'PENDING', 'SENDING', 'PROCESSING', 'RETRY', 'FAILED'];
+    case 'FAILED':
+      return ['QUEUED', 'PENDING', 'SENDING', 'PROCESSING', 'RETRY', 'SENT'];
     default:
       return [];
   }
@@ -260,10 +367,12 @@ export function verifyWhatsAppWebhookChallenge(mode, token) {
   return expected.length === supplied.length && timingSafeEqual(expected, supplied);
 }
 
-export async function processWhatsAppWebhook(body) {
+export async function processWhatsAppWebhook(body, dbInstance = null) {
   if (!body || typeof body !== 'object') return;
+  const db = dbInstance || firestore;
   const entries = body.entry;
   if (!Array.isArray(entries)) return;
+
   for (const entry of entries) {
     if (!entry || typeof entry !== 'object') continue;
     const changes = entry.changes;
@@ -292,28 +401,87 @@ export async function processWhatsAppWebhook(body) {
           ? String(rawProviderCode)
           : undefined;
         const safeProviderCode = providerCode && /^[A-Za-z0-9_-]{1,32}$/.test(providerCode) ? providerCode : undefined;
-        await prisma.whatsAppNotification.updateMany({
-          where: {
-            status: { in: allowedPreviousStatuses(status) },
-            OR: [
-              { providerMessageId: statusData.id },
-              ...(notificationId ? [{ id: notificationId }] : [])
-            ]
-          },
-          data: {
-            status,
-            providerMessageId: statusData.id,
-            ...(status === WhatsAppNotificationStatus.SENT ? { sentAt: new Date() } : {}),
-            ...(status === WhatsAppNotificationStatus.DELIVERED ? { deliveredAt: new Date() } : {}),
-            ...(status === WhatsAppNotificationStatus.READ ? { readAt: new Date() } : {}),
-            failedAt: status === WhatsAppNotificationStatus.FAILED ? new Date() : null,
-            lastErrorCode: status === WhatsAppNotificationStatus.FAILED
-              ? (safeProviderCode === undefined ? 'provider_failed' : `provider_${safeProviderCode}`).slice(0, 64)
-              : null
+
+        // 1. Update in Firestore
+        if (db) {
+          try {
+            let matchedDocs = [];
+            if (statusData.id) {
+              const snap = await db.collection('whatsappNotifications')
+                .where('providerMessageId', '==', statusData.id)
+                .get();
+              matchedDocs = snap.docs;
+            }
+            if (matchedDocs.length === 0 && notificationId) {
+              const docSnap = await db.collection('whatsappNotifications').doc(notificationId).get();
+              if (docSnap.exists) matchedDocs = [docSnap];
+            }
+
+            for (const doc of matchedDocs) {
+              const currentStatus = doc.data().status;
+              if (allowedPreviousStatuses(status).includes(currentStatus)) {
+                await doc.ref.update({
+                  status,
+                  providerMessageId: statusData.id,
+                  ...(status === 'SENT' ? { sentAt: FieldValue.serverTimestamp() } : {}),
+                  ...(status === 'DELIVERED' ? { deliveredAt: FieldValue.serverTimestamp() } : {}),
+                  ...(status === 'READ' ? { readAt: FieldValue.serverTimestamp() } : {}),
+                  failedAt: status === 'FAILED' ? FieldValue.serverTimestamp() : null,
+                  lastErrorCode: status === 'FAILED'
+                    ? (safeProviderCode === undefined ? 'provider_failed' : `provider_${safeProviderCode}`).slice(0, 64)
+                    : null,
+                  updatedAt: FieldValue.serverTimestamp()
+                });
+              }
+            }
+          } catch (err) {
+            console.error('Failed to process WhatsApp webhook in Firestore:', err?.message || err);
           }
-        });
+        }
       }
     }
+  }
+}
+
+/**
+ * Retrieves the latest WhatsApp notification records from Firestore for administrative display.
+ *
+ * @param {object} [options]
+ * @param {number} [options.limit=500]
+ * @param {import('firebase-admin/firestore').Firestore} [options.dbInstance]
+ * @returns {Promise<Array<object>>}
+ */
+export async function getAdminWhatsAppNotificationsFirestore({ limit = 500, dbInstance = null } = {}) {
+  const db = dbInstance || firestore;
+  if (!db) return [];
+
+  try {
+    const snap = await db.collection('whatsappNotifications')
+      .orderBy('createdAt', 'desc')
+      .limit(limit)
+      .get();
+
+    return snap.docs.map((doc) => {
+      const data = doc.data();
+      return {
+        id: doc.id,
+        bookingReference: data.bookingReference || null,
+        recipientType: data.recipientType || 'CUSTOMER',
+        event: data.event,
+        eventValue: data.eventValue || null,
+        status: data.status,
+        attempts: data.attempts || 0,
+        lastErrorCode: data.lastErrorCode || null,
+        createdAt: normalizeDate(data.createdAt) || new Date(),
+        sentAt: normalizeDate(data.sentAt),
+        deliveredAt: normalizeDate(data.deliveredAt),
+        readAt: normalizeDate(data.readAt),
+        failedAt: normalizeDate(data.failedAt)
+      };
+    });
+  } catch (err) {
+    console.error('Failed to fetch WhatsApp notifications from Firestore:', err?.message || err);
+    return [];
   }
 }
 

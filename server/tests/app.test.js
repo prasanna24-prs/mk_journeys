@@ -3,10 +3,10 @@ import { describe, expect, it } from 'vitest';
 import { app } from '../src/app.js';
 
 describe('API security boundaries', () => {
-  it('requires a customer session for the current-user endpoint', async () => {
+  it('returns 410 Gone for decommissioned legacy authentication endpoints', async () => {
     const response = await request(app).get('/api/auth/me');
-    expect(response.status).toBe(401);
-    expect(response.body).toMatchObject({ message: 'Sign in is required.' });
+    expect(response.status).toBe(410);
+    expect(response.body).toMatchObject({ message: expect.stringContaining('decommissioned') });
   });
 
   it('requires an authenticated customer before creating a seat lock', async () => {
@@ -85,7 +85,7 @@ describe('API security boundaries', () => {
 
   it('rejects state-changing requests without an allowed origin', async () => {
     const response = await request(app)
-      .post('/api/auth/logout')
+      .post('/api/seats/lock')
       .set('Origin', 'https://untrusted.example')
       .send({});
     expect(response.status).toBe(403);

@@ -4,30 +4,24 @@ import { parseConfig } from '../src/config.js';
 const productionEnvironment = {
   NODE_ENV: 'production',
   PORT: '3000',
-  DATABASE_URL: 'postgresql://user:password@db.example/mk_journeys?sslmode=require',
   WEB_ORIGIN: 'https://journeys.example',
   PUBLIC_APP_URL: 'https://journeys.example',
-  SESSION_SECURE: 'true'
+  SESSION_SECURE: 'true',
+  PASSENGER_RESERVATION_SECRET: 'test-secret-with-more-than-32-characters-for-testing-only'
 };
 
 describe('production configuration', () => {
-  it('accepts a separate PostgreSQL database and HTTPS cookie origin', () => {
+  it('accepts HTTPS origin and secure cookie configuration', () => {
     const config = parseConfig(productionEnvironment);
     expect(config.webOrigins).toEqual(['https://journeys.example']);
     expect(config.secureCookies).toBe(true);
     expect(config.cookieSameSite).toBe('lax');
   });
 
-  it('rejects a missing database URL and test database names', () => {
-    expect(() => parseConfig({ ...productionEnvironment, DATABASE_URL: '' })).toThrow(/DATABASE_URL/);
-    expect(() => parseConfig({
-      ...productionEnvironment,
-      DATABASE_URL: 'postgresql://user:password@db.example/mk_journeys_test?sslmode=require'
-    })).toThrow(/test database/);
-    expect(() => parseConfig({
-      ...productionEnvironment,
-      DATABASE_URL: 'postgresql://user:password@db.example/mk_journeys'
-    })).toThrow(/require TLS/);
+  it('operates completely without DATABASE_URL in production', () => {
+    const config = parseConfig(productionEnvironment);
+    expect(config.port).toBe(3000);
+    expect(config.nodeEnv).toBe('production');
   });
 
   it('requires HTTPS origins and secure production cookies', () => {
@@ -64,5 +58,30 @@ describe('production configuration', () => {
     });
     expect(config.whatsappEnabled).toBe(true);
     expect(config.whatsappAdminTo).toBe('15551234567');
+  });
+
+  it('validates PASSENGER_RESERVATION_SECRET configuration', () => {
+    expect(() => parseConfig({ ...productionEnvironment, PASSENGER_RESERVATION_SECRET: '' })).toThrow(
+      /PASSENGER_RESERVATION_SECRET must be configured/
+    );
+    expect(() => parseConfig({ ...productionEnvironment, PASSENGER_RESERVATION_SECRET: 'short-secret' })).toThrow(
+      /at least 32 characters/
+    );
+    const valid = parseConfig({
+      ...productionEnvironment,
+      PASSENGER_RESERVATION_SECRET: 'valid-secret-with-more-than-32-characters-long'
+    });
+    expect(valid.passengerReservationSecret).toBe('valid-secret-with-more-than-32-characters-long');
+  });
+
+  it('configures default and custom ADMIN_EMAIL', () => {
+    const defaultConfig = parseConfig(productionEnvironment);
+    expect(defaultConfig.adminEmail).toBe('mkjourneysofficial@gmail.com');
+
+    const customConfig = parseConfig({
+      ...productionEnvironment,
+      ADMIN_EMAIL: 'custom-admin@example.test'
+    });
+    expect(customConfig.adminEmail).toBe('custom-admin@example.test');
   });
 });

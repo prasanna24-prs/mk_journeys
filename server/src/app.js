@@ -1,4 +1,3 @@
-import argon2 from 'argon2';
 import compression from 'compression';
 import cors from 'cors';
 import express from 'express';
@@ -6,19 +5,81 @@ import { rateLimit } from 'express-rate-limit';
 import helmet from 'helmet';
 import puppeteer from 'puppeteer';
 import QRCode from 'qrcode';
-import { BookingStatus, PaymentStatus, Prisma, UserRole, WhatsAppNotificationEvent, WhatsAppRecipientType } from '@prisma/client';
 import { z } from 'zod';
 import { config, hasMailConfiguration, hasWhatsAppConfiguration } from './config.js';
-import { prisma } from './db.js';
-import { sendPasswordResetEmail, sendVerificationEmail } from './mail.js';
+import {
+  sendNewBookingEmails,
+  sendCustomerBookingConfirmedEmail,
+  sendCustomerBookingCancelledEmail,
+  sendCustomerBookingRejectedEmail
+} from './mail.js';
 import { bookingReference, csvCell, encryptAadhaar, hashToken, newOpaqueToken, safePublicUrl } from './utils.js';
 import { formatTicketDateTime, getDefaultTicketLogoDataUrl, renderTicketHtml } from './ticket.js';
 import {
   enqueueWhatsAppNotification,
   processWhatsAppWebhook,
   verifyWhatsAppWebhookChallenge,
-  verifyWhatsAppWebhookSignature
+  verifyWhatsAppWebhookSignature,
+  getAdminWhatsAppNotificationsFirestore,
+  WhatsAppNotificationEvent,
+  WhatsAppRecipientType
 } from './whatsapp.js';
+import {
+  createAdminActivityLogFirestore,
+  getAdminActivityLogsFirestore,
+  getPreviousTicketScanFirestore
+} from './activityLogService.js';
+import { auth, firestore } from './firebase.js';
+import { verifyCustomerToken, optionalCustomerToken, verifyAdminToken } from './authMiddleware.js';
+import {
+  adminSettingsSchema,
+  defaultAdminSettings,
+  emailSchema,
+  phoneSchema,
+  passwordSchema,
+  emptyOrEmailSchema,
+  emptyOrPhoneSchema,
+  CANONICAL_TRIP_ID,
+  SEAT_LAYOUT
+} from './settingsSchema.js';
+import {
+  lockSeatFirestore,
+  releaseSeatLockFirestore,
+  getActiveSeatLocksFirestore,
+  getActiveSeatReservationsFirestore,
+  createBookingFirestore,
+  getCustomerBookingsFirestore,
+  getBookingByReferenceFirestore,
+  cancelBookingCustomerFirestore,
+  getOrCreateCustomerProfile,
+  updateCustomerProfile,
+  getAdminDashboardMetricsFirestore,
+  getAdminBookingsFirestore,
+  updateAdminBookingStatusFirestore,
+  updateAdminPaymentStatusFirestore,
+  getAdminPaymentsFirestore,
+  getAdminPassengersFirestore,
+  verifyTicketTokenFirestore,
+  getTripFirestore,
+  getActiveTripFirestore,
+  getSeatsFirestore,
+  updateSeatEnabledFirestore,
+  getAdminSettingsFirestore,
+  updateAdminSettingsFirestore,
+  getAdminSeatsFirestore,
+  getAdminTripsFirestore,
+  updateTripFirestore,
+  getAdminReportsFirestore,
+  BookingStatusEnum,
+  PaymentStatusEnum
+} from './firestoreService.js';
+
+export const UserRole = Object.freeze({
+  CUSTOMER: 'CUSTOMER',
+  ADMIN: 'ADMIN'
+});
+export const BookingStatus = BookingStatusEnum;
+export const PaymentStatus = PaymentStatusEnum;
 
 class HttpError extends Error {
   constructor(status, message) {
@@ -31,6 +92,9 @@ const asyncRoute = (handler) =>
   (req, res, next) => { void handler(req, res).catch(next); };
 
 const requiredUser = (req) => {
+  if (req.admin) {
+    return { userId: req.admin.uid, uid: req.admin.uid, role: UserRole.ADMIN, name: req.admin.name, email: req.admin.email };
+  }
   if (!req.auth) throw new HttpError(401, 'Sign in is required.');
   return req.auth;
 };
@@ -39,23 +103,17 @@ const requiredCustomer = (req) => {
   if (user.role !== UserRole.CUSTOMER) throw new HttpError(403, 'Customer access is required.');
   return user;
 };
-function readCookie(req, name) {
-  const pair = req.get('cookie')?.split(';').map((part) => part.trim()).find((part) => part.startsWith(`${name}=`));
-  if (!pair) return undefined;
-  try { return decodeURIComponent(pair.slice(name.length + 1)); } catch { return undefined; }
-}
 
-const adminOnly = (req, _res, next) => {
-  if (!req.auth) return next(new HttpError(401, 'Sign in is required.'));
-  if (req.auth.role !== UserRole.ADMIN) return next(new HttpError(403, 'Administrator access is required.'));
-  next();
+const adminOnly = (req, res, next) => {
+  return verifyAdminToken(req, res, (err) => {
+    if (err) return next(err);
+    if (req.admin) {
+      req.auth = { userId: req.admin.uid, role: UserRole.ADMIN, name: req.admin.name, email: req.admin.email };
+    }
+    next();
+  });
 };
 
-const emailSchema = z.string().trim().email().max(254).transform((value) => value.toLowerCase());
-const phoneSchema = z.string().trim().regex(/^[+\d][\d\s()-]{6,19}$/, 'Enter a valid phone number.');
-const passwordSchema = z.string().min(12).max(128);
-const emptyOrEmailSchema = z.union([z.literal(''), emailSchema]);
-const emptyOrPhoneSchema = z.union([z.literal(''), phoneSchema]);
 const listPaginationSchema = z.object({
   page: z.coerce.number().int().min(1).max(100_000).default(1),
   pageSize: z.coerce.number().int().min(1).max(100).default(50)
@@ -67,41 +125,6 @@ const paymentTransitions = {
   VERIFIED: [PaymentStatus.REFUND_PENDING, PaymentStatus.REFUNDED],
   REFUND_PENDING: [PaymentStatus.VERIFIED, PaymentStatus.REFUNDED],
   REFUNDED: []
-};
-const adminSettingsSchema = z.object({
-  companyName: z.string().trim().min(2).max(100),
-  websiteName: z.string().trim().min(2).max(100),
-  contactEmail: emptyOrEmailSchema,
-  contactPhone: emptyOrPhoneSchema,
-  whatsappPhone: z.string().trim().max(20),
-  logoDataUrl: z.string().max(18_000).refine(
-    (value) => value === '' || /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(value),
-    'Upload a PNG, JPEG or WebP logo.'
-  ),
-  maintenanceMode: z.boolean(),
-  bookingsEnabled: z.boolean(),
-  announcementMessage: z.string().trim().max(200),
-  maxPassengersPerBooking: z.number().int().min(1).max(21),
-  seatLockMinutes: z.number().int().min(1).max(30),
-  allowCancellationRequests: z.boolean(),
-  cancellationPolicy: z.string().trim().max(500),
-  ticketFooter: z.string().trim().max(180)
-}).strict();
-const defaultAdminSettings = {
-  companyName: 'MK JOURNEYS',
-  websiteName: 'MK JOURNEYS',
-  contactEmail: '',
-  contactPhone: '',
-  whatsappPhone: config.adminPhone,
-  logoDataUrl: '',
-  maintenanceMode: false,
-  bookingsEnabled: true,
-  announcementMessage: '',
-  maxPassengersPerBooking: 21,
-  seatLockMinutes: 5,
-  allowCancellationRequests: true,
-  cancellationPolicy: 'Cancellation requests are reviewed by the MK JOURNEYS team.',
-  ticketFooter: 'Scan the QR code to verify your ticket'
 };
 const profileSchema = z.object({
   name: z.string().trim().min(2).max(100),
@@ -126,9 +149,6 @@ const encryptedAadhaar = (value) => {
   if (!config.aadhaarEncryptionKey) throw new HttpError(503, 'Aadhaar storage is unavailable until encryption is configured.');
   return { aadhaarEncrypted: encryptAadhaar(value, Buffer.from(config.aadhaarEncryptionKey, 'base64')) };
 };
-const safeUser = (user) => ({
-  id: user.id, name: user.name, email: user.email, phone: user.phone, role: user.role
-});
 
 const app = express();
 app.disable('x-powered-by');
@@ -142,7 +162,7 @@ app.use(cors({
   },
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type']
+  allowedHeaders: ['Content-Type', 'Authorization']
 }));
 app.use(express.json({
   limit: '32kb',
@@ -162,22 +182,6 @@ app.use((req, _res, next) => {
     if (!req.is('application/json')) return next(new HttpError(415, 'Requests must use application/json.'));
   }
   next();
-});
-
-app.use((req, _res, next) => {
-  void (async () => {
-    const token = readCookie(req, config.cookieName);
-    if (!token) return;
-    const session = await prisma.session.findUnique({
-      where: { tokenHash: hashToken(token) },
-      include: { user: { select: { id: true, role: true } } }
-    });
-    if (session && session.expiresAt > new Date()) {
-      req.auth = { userId: session.userId, role: session.user.role };
-    } else if (session) {
-      await prisma.session.delete({ where: { id: session.id } });
-    }
-  })().then(() => next()).catch(next);
 });
 
 const authLimiter = rateLimit({
@@ -215,80 +219,62 @@ const webhookLimiter = rateLimit({
 });
 
 async function getActiveTrip() {
-  const trip = await prisma.trip.findFirst({ where: { bookingOpen: true }, orderBy: { createdAt: 'asc' } });
-  if (!trip) throw new HttpError(503, 'Booking is currently unavailable.');
-  return trip;
+  const fsTrip = await getActiveTripFirestore();
+  if (fsTrip) return fsTrip;
+  throw new HttpError(503, 'Booking is currently unavailable.');
 }
 
 async function getFirstTrip() {
-  const trip = await prisma.trip.findFirst({ orderBy: { createdAt: 'asc' } });
-  if (!trip) throw new HttpError(503, 'Trip seating is not configured.');
-  return trip;
-}
-
-async function getAdminSettings() {
-  const stored = await prisma.appSetting.findUnique({ where: { key: 'adminSettings' }, select: { value: true } });
-  if (stored) {
-    let value;
-    try {
-      value = JSON.parse(stored.value);
-    } catch {
-      throw new Error('Stored administrator settings are invalid JSON.');
-    }
-    const parsed = adminSettingsSchema.safeParse(value);
-    if (!parsed.success) throw new Error('Stored administrator settings failed validation.');
-    return parsed.data;
+  try {
+    const fsTrip = await getTripFirestore(CANONICAL_TRIP_ID);
+    if (fsTrip) return fsTrip;
+  } catch (err) {
+    if (err?.status !== 404) throw err;
   }
-  const [legacyPhone, legacyAnnouncement] = await Promise.all([
-    prisma.appSetting.findUnique({ where: { key: 'whatsappPhone' }, select: { value: true } }),
-    prisma.appSetting.findUnique({ where: { key: 'bookingAnnouncement' }, select: { value: true } })
-  ]);
   return {
-    ...defaultAdminSettings,
-    whatsappPhone: legacyPhone?.value || config.adminPhone,
-    announcementMessage: legacyAnnouncement?.value || ''
+    id: CANONICAL_TRIP_ID,
+    name: 'MK JOURNEYS Strangers Trip',
+    capacity: 21,
+    bookingOpen: true,
+    announcement: '',
+    tripDate: null
   };
 }
 
-function setSessionCookie(res, token, expiresAt) {
-  res.cookie(config.cookieName, token, {
-    httpOnly: true,
-    secure: config.secureCookies,
-    sameSite: config.cookieSameSite,
-    expires: expiresAt,
-    path: '/',
-    ...(config.cookieDomain ? { domain: config.cookieDomain } : {})
-  });
+async function getAdminSettings() {
+  const fsSettings = await getAdminSettingsFirestore();
+  if (fsSettings) return fsSettings;
+  return {
+    ...defaultAdminSettings,
+    whatsappPhone: config.adminPhone,
+    announcementMessage: ''
+  };
 }
 
-async function createSession(userId, res) {
-  const token = newOpaqueToken();
-  const expiresAt = new Date(Date.now() + config.sessionTtlHours * 60 * 60 * 1000);
-  await prisma.session.create({ data: { userId, tokenHash: hashToken(token), expiresAt } });
-  setSessionCookie(res, token, expiresAt);
-}
+async function audit(actorId, action, recordType, recordId, metadata = {}, maybeActorEmail = null, maybeActorName = null) {
+  const safeMetadata = typeof metadata === 'object' && metadata !== null ? metadata : {};
+  const actorEmail = typeof maybeActorEmail === 'string' ? maybeActorEmail : null;
+  const actorName = typeof maybeActorName === 'string' ? maybeActorName : null;
 
-async function audit(actorId, action, recordType, recordId, tx = prisma) {
-  await tx.adminActivityLog.create({ data: { actorId, action, recordType, recordId } });
-}
-
-async function mailVerification(email) {
-  if (!hasMailConfiguration) throw new HttpError(503, 'Account registration requires configured email delivery.');
-  const token = newOpaqueToken();
-  await prisma.emailVerificationToken.deleteMany({ where: { email } });
-  await prisma.emailVerificationToken.create({
-    data: { email, tokenHash: hashToken(token), expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000) }
-  });
   try {
-    await sendVerificationEmail(email, token);
-  } catch {
-    await prisma.emailVerificationToken.deleteMany({ where: { email } });
-    throw new HttpError(503, 'Verification email could not be delivered. Please try again later.');
+    await createAdminActivityLogFirestore({
+      actorId,
+      actorEmail,
+      actorName,
+      action,
+      recordType,
+      recordId,
+      metadata: safeMetadata
+    });
+  } catch (err) {
+    console.error('Audit log failure in Firestore:', err?.message || err);
   }
 }
 
 const healthCheck = asyncRoute(async (_req, res) => {
-  await prisma.$queryRaw`SELECT 1`;
+  if (firestore) {
+    await firestore.collection('settings').doc('admin').get();
+  }
   res.json({ status: 'ok' });
 });
 app.get(['/health', '/api/health'], healthCheck);
@@ -313,155 +299,34 @@ app.post('/api/whatsapp/webhook', webhookLimiter, asyncRoute(async (req, res) =>
   res.status(200).json({ received: true });
 }));
 
-app.get('/api/auth/me', asyncRoute(async (req, res) => {
-  if (!req.auth) throw new HttpError(401, 'Sign in is required.');
-  const user = await prisma.user.findUnique({ where: { id: req.auth.userId } });
-  if (!user || !user.emailVerified) throw new HttpError(401, 'Sign in is required.');
-  res.json({ user: safeUser(user) });
-}));
-
-app.post('/api/auth/register', authLimiter, asyncRoute(async (req, res) => {
-  const body = profileSchema.extend({ password: passwordSchema }).parse(req.body);
-  if (!hasMailConfiguration) throw new HttpError(503, 'Account registration is unavailable until email delivery is configured.');
-  const existing = await prisma.user.findUnique({ where: { email: body.email } });
-  if (existing?.emailVerified) throw new HttpError(409, 'An account already exists for that email address.');
-
-  if (existing) {
-    const passwordHash = await argon2.hash(body.password, { type: argon2.argon2id });
-    await prisma.user.update({
-      where: { id: existing.id },
-      data: { name: body.name, phone: body.phone, passwordHash }
-    });
-    await mailVerification(body.email);
-    res.status(202).json({ verificationRequired: true });
-    return;
-  }
-
-  const passwordHash = await argon2.hash(body.password, { type: argon2.argon2id });
-  await prisma.user.create({
-    data: { name: body.name, email: body.email, phone: body.phone, passwordHash, role: UserRole.CUSTOMER }
+app.all('/api/auth/*', (_req, res) => {
+  res.status(410).json({
+    message: 'Legacy authentication has been decommissioned. Please sign in using Firebase Authentication.'
   });
-  try {
-    await mailVerification(body.email);
-  } catch (error) {
-    await prisma.user.deleteMany({ where: { email: body.email, emailVerified: false } });
-    throw error;
-  }
-  res.status(202).json({ verificationRequired: true });
-}));
+});
 
-app.post('/api/auth/verify-email', authLimiter, asyncRoute(async (req, res) => {
-  const { token } = z.object({ token: z.string().min(32).max(200) }).parse(req.body);
-  const tokenHash = hashToken(token);
-  const verification = await prisma.emailVerificationToken.findUnique({ where: { tokenHash } });
-  if (!verification || verification.expiresAt <= new Date()) throw new HttpError(400, 'This verification link is invalid or expired.');
-  await prisma.$transaction(async (tx) => {
-    const consumed = await tx.emailVerificationToken.deleteMany({
-      where: { id: verification.id, tokenHash, expiresAt: { gt: new Date() } }
-    });
-    if (consumed.count !== 1) throw new HttpError(400, 'This verification link is invalid or expired.');
-    const updated = await tx.user.updateMany({ where: { email: verification.email }, data: { emailVerified: true } });
-    if (updated.count !== 1) throw new HttpError(400, 'This verification link is invalid or expired.');
+app.post('/api/admin/auth/login', (_req, res) => {
+  res.status(410).json({
+    message: 'PostgreSQL administrator authentication has been decommissioned. Please sign in using Firebase Authentication.'
   });
-  res.json({ verified: true });
-}));
+});
 
-app.post('/api/auth/resend-verification', resendVerificationLimiter, asyncRoute(async (req, res) => {
-  const { email } = z.object({ email: emailSchema }).parse(req.body);
-  if (!hasMailConfiguration) throw new HttpError(503, 'Email delivery is not configured. Please try again later.');
-  const user = await prisma.user.findUnique({ where: { email }, select: { emailVerified: true } });
-  if (user && !user.emailVerified) await mailVerification(email);
-  res.status(202).json({ message: 'If this account needs verification, follow the instructions if they arrive.' });
-}));
-
-app.post('/api/auth/login', authLimiter, asyncRoute(async (req, res) => {
-  const body = z.object({ email: emailSchema, password: z.string().min(1).max(128) }).parse(req.body);
-  const user = await prisma.user.findUnique({ where: { email: body.email } });
-  if (!user || !user.emailVerified || !(await argon2.verify(user.passwordHash, body.password))) {
-    throw new HttpError(401, 'Email or password is incorrect.');
-  }
-  await createSession(user.id, res);
-  res.json({ user: safeUser(user) });
-}));
-
-app.post('/api/admin/auth/login', authLimiter, asyncRoute(async (req, res) => {
-  const body = z.object({ email: emailSchema, password: z.string().min(1).max(128) }).parse(req.body);
-  const user = await prisma.user.findUnique({ where: { email: body.email } });
-  if (!user || user.role !== UserRole.ADMIN || !user.emailVerified || !(await argon2.verify(user.passwordHash, body.password))) {
-    throw new HttpError(401, 'Email or password is incorrect.');
-  }
-  const token = newOpaqueToken();
-  const expiresAt = new Date(Date.now() + config.sessionTtlHours * 60 * 60 * 1000);
-  await prisma.$transaction(async (tx) => {
-    await tx.session.create({ data: { userId: user.id, tokenHash: hashToken(token), expiresAt } });
-    await audit(user.id, 'ADMIN_LOGIN', 'User', user.id, tx);
-  });
-  setSessionCookie(res, token, expiresAt);
-  res.json({ user: safeUser(user) });
-}));
-
-app.post('/api/auth/logout', asyncRoute(async (req, res) => {
-  const token = readCookie(req, config.cookieName);
-  if (token) await prisma.session.deleteMany({ where: { tokenHash: hashToken(token) } });
-  res.clearCookie(config.cookieName, {
-    httpOnly: true,
-    secure: config.secureCookies,
-    sameSite: config.cookieSameSite,
-    path: '/',
-    ...(config.cookieDomain ? { domain: config.cookieDomain } : {})
-  });
-  res.status(204).end();
-}));
-
-app.post('/api/auth/forgot-password', recoveryLimiter, asyncRoute(async (req, res) => {
-  const { email } = z.object({ email: emailSchema }).parse(req.body);
-  const genericResponse = { message: 'If this account is eligible, follow the reset instructions if they arrive.' };
-  const user = await prisma.user.findUnique({ where: { email } });
-  if (user?.emailVerified && hasMailConfiguration) {
-    const token = newOpaqueToken();
-    await prisma.passwordResetToken.deleteMany({ where: { userId: user.id } });
-    const reset = await prisma.passwordResetToken.create({
-      data: { userId: user.id, tokenHash: hashToken(token), expiresAt: new Date(Date.now() + 30 * 60 * 1000) }
-    });
-    try {
-      await sendPasswordResetEmail(user.email, token);
-    } catch {
-      await prisma.passwordResetToken.deleteMany({ where: { id: reset.id } });
+app.get('/api/admin/auth/me', adminOnly, asyncRoute(async (req, res) => {
+  res.json({
+    admin: {
+      id: req.admin.uid,
+      uid: req.admin.uid,
+      name: req.admin.name,
+      email: req.admin.email,
+      role: 'ADMIN',
+      emailVerified: true
     }
-  }
-  res.json(genericResponse);
-}));
-
-app.post('/api/auth/reset-password', recoveryLimiter, asyncRoute(async (req, res) => {
-  const { token, password } = z.object({ token: z.string().min(32).max(200), password: passwordSchema }).parse(req.body);
-  const tokenHash = hashToken(token);
-  const reset = await prisma.passwordResetToken.findUnique({ where: { tokenHash } });
-  if (!reset || reset.expiresAt <= new Date()) throw new HttpError(400, 'This password reset link is invalid or expired.');
-  const passwordHash = await argon2.hash(password, { type: argon2.argon2id });
-  await prisma.$transaction(async (tx) => {
-    const consumed = await tx.passwordResetToken.deleteMany({
-      where: { id: reset.id, tokenHash, expiresAt: { gt: new Date() } }
-    });
-    if (consumed.count !== 1) throw new HttpError(400, 'This password reset link is invalid or expired.');
-    await tx.user.update({ where: { id: reset.userId }, data: { passwordHash } });
-    await tx.passwordResetToken.deleteMany({ where: { userId: reset.userId } });
-    await tx.session.deleteMany({ where: { userId: reset.userId } });
   });
-  res.json({ reset: true });
 }));
 
 app.get('/api/seats', asyncRoute(async (_req, res) => {
   const [trip, settings] = await Promise.all([getFirstTrip(), getAdminSettings()]);
-  const now = new Date();
-  await prisma.seatLock.deleteMany({ where: { tripId: trip.id, expiresAt: { lte: now } } });
-  const seats = await prisma.seat.findMany({
-    where: { tripId: trip.id },
-    include: {
-      locks: { where: { expiresAt: { gt: now } }, select: { expiresAt: true } },
-      assignments: { select: { booking: { select: { status: true } } } }
-    },
-    orderBy: { number: 'asc' }
-  });
+  const seats = await getSeatsFirestore(trip.id);
   res.json({
     bookingOpen: trip.bookingOpen && settings.bookingsEnabled && !settings.maintenanceMode,
     announcement: settings.announcementMessage || trip.announcement || '',
@@ -470,69 +335,46 @@ app.get('/api/seats', asyncRoute(async (_req, res) => {
     contactPhone: settings.contactPhone,
     maxPassengersPerBooking: settings.maxPassengersPerBooking,
     seatLockMinutes: settings.seatLockMinutes,
-    seats: seats.map((seat) => ({
-      id: seat.number,
-      number: seat.number,
-      row: seat.number >= 17 ? 5 : Math.ceil(seat.number / 4),
-      side: seat.number >= 17
-        ? seat.number < 19 ? 'left' : seat.number === 19 ? 'center' : 'right'
-        : (seat.number - 1) % 4 < 2 ? 'left' : 'right',
-      type: seat.number >= 17
-        ? seat.number === 19 ? 'center' : 'rear'
-        : (seat.number - 1) % 4 === 0 || (seat.number - 1) % 4 === 3 ? 'window' : 'aisle',
-      status: seat.assignments.length ? 'booked' : !seat.enabled ? 'unavailable' : seat.locks.length ? 'locked' : 'available',
-      ...(seat.locks[0] ? { lockedUntil: seat.locks[0].expiresAt.getTime() } : {})
-    }))
+    seats
   });
 }));
 
-app.post('/api/seats/lock', bookingLimiter, asyncRoute(async (req, res) => {
-  const user = requiredCustomer(req);
+app.post('/api/seats/lock', bookingLimiter, verifyCustomerToken, asyncRoute(async (req, res) => {
   const { seatNumber } = z.object({ seatNumber: z.number().int().min(1).max(21) }).parse(req.body);
   const settings = await getAdminSettings();
   if (settings.maintenanceMode || !settings.bookingsEnabled) throw new HttpError(503, 'Booking is currently unavailable.');
   const trip = await getActiveTrip();
-  const now = new Date();
-  const expiresAt = new Date(now.getTime() + settings.seatLockMinutes * 60 * 1000);
+  if (!trip.bookingOpen) throw new HttpError(503, 'Booking is currently unavailable.');
+
+  let result;
   try {
-    await prisma.$transaction(async (tx) => {
-      await tx.seatLock.deleteMany({ where: { tripId: trip.id, expiresAt: { lte: now } } });
-      const seat = await tx.seat.findUnique({ where: { tripId_number: { tripId: trip.id, number: seatNumber } } });
-      if (!seat) throw new HttpError(404, 'Seat was not found.');
-      if (!seat.enabled) throw new HttpError(409, 'This seat is unavailable.');
-      const assignment = await tx.seatReservation.findUnique({ where: { tripId_seatId: { tripId: trip.id, seatId: seat.id } } });
-      if (assignment) throw new HttpError(409, 'This seat has already been requested or booked.');
-      const lock = await tx.seatLock.findUnique({ where: { tripId_seatId: { tripId: trip.id, seatId: seat.id } } });
-      if (lock && lock.userId !== user.userId && lock.expiresAt > now) {
-        throw new HttpError(409, 'This seat is temporarily held by another traveller.');
-      }
-      const alreadyHeld = lock?.userId === user.userId && lock.expiresAt > now;
-      if (!alreadyHeld) {
-        const heldCount = await tx.seatLock.count({ where: { tripId: trip.id, userId: user.userId, expiresAt: { gt: now } } });
-        if (heldCount >= settings.maxPassengersPerBooking) {
-          throw new HttpError(409, `A booking can include at most ${settings.maxPassengersPerBooking} passenger${settings.maxPassengersPerBooking === 1 ? '' : 's'}.`);
-        }
-      }
-      if (lock) {
-        await tx.seatLock.update({ where: { id: lock.id }, data: { userId: user.userId, expiresAt } });
-      } else {
-        await tx.seatLock.create({ data: { tripId: trip.id, seatId: seat.id, userId: user.userId, expiresAt } });
-      }
-    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
-  } catch (error) {
-    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') throw new HttpError(409, 'This seat is temporarily held by another traveller.');
-    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2034') throw new HttpError(409, 'Seat availability changed. Please try again.');
-    throw error;
+    result = await lockSeatFirestore({
+      tripId: trip.id,
+      seatNumber,
+      userId: req.customer.uid,
+      ttlMinutes: settings.seatLockMinutes,
+      maxPassengers: settings.maxPassengersPerBooking
+    });
+  } catch (err) {
+    if (err.status) throw new HttpError(err.status, err.message);
+    throw err;
   }
-  res.json({ locked: true, expiresAt });
+  res.json(result);
 }));
 
-app.delete('/api/seats/lock', asyncRoute(async (req, res) => {
-  const user = requiredCustomer(req);
+app.delete('/api/seats/lock', verifyCustomerToken, asyncRoute(async (req, res) => {
   const { seatNumber } = z.object({ seatNumber: z.number().int().min(1).max(21) }).parse(req.body);
   const trip = await getFirstTrip();
-  const seat = await prisma.seat.findUnique({ where: { tripId_number: { tripId: trip.id, number: seatNumber } } });
-  if (seat) await prisma.seatLock.deleteMany({ where: { tripId: trip.id, seatId: seat.id, userId: user.userId } });
+  try {
+    await releaseSeatLockFirestore({
+      tripId: trip.id,
+      seatNumber,
+      userId: req.customer.uid
+    });
+  } catch (err) {
+    if (err.status) throw new HttpError(err.status, err.message);
+    throw err;
+  }
   res.status(204).end();
 }));
 
@@ -543,12 +385,11 @@ function buildWhatsAppLink(phone, message) {
 }
 
 async function getAdminPhone() {
-  const setting = await prisma.appSetting.findUnique({ where: { key: 'whatsappPhone' }, select: { value: true } });
-  return setting?.value || config.adminPhone;
+  const settings = await getAdminSettings();
+  return settings.whatsappPhone || config.adminPhone;
 }
 
-app.post('/api/bookings', bookingLimiter, asyncRoute(async (req, res) => {
-  const user = requiredCustomer(req);
+app.post('/api/bookings', bookingLimiter, verifyCustomerToken, asyncRoute(async (req, res) => {
   const body = z.object({
     seats: z.array(z.number().int().min(1).max(21)).min(1).max(21),
     passengers: z.array(passengerSchema).min(1).max(21),
@@ -562,254 +403,245 @@ app.post('/api/bookings', bookingLimiter, asyncRoute(async (req, res) => {
     throw new HttpError(400, 'Provide one passenger record for every selected seat.');
   }
 
-  const existing = await prisma.booking.findUnique({
-    where: { userId_idempotencyKey: { userId: user.userId, idempotencyKey: body.idempotencyKey } },
-    select: { id: true, reference: true }
-  });
-  if (existing) {
-    res.status(200).json({ booking: existing });
-    return;
-  }
-
   const settings = await getAdminSettings();
   if (settings.maintenanceMode || !settings.bookingsEnabled) throw new HttpError(503, 'Booking is currently unavailable.');
   if (body.seats.length > settings.maxPassengersPerBooking) {
     throw new HttpError(400, `A booking can include at most ${settings.maxPassengersPerBooking} passenger${settings.maxPassengersPerBooking === 1 ? '' : 's'}.`);
   }
 
-  if (body.whatsappConsent) {
-    const account = await prisma.user.findUnique({ where: { id: user.userId }, select: { phone: true } });
-    if (!account || !/^\+[1-9]\d{6,14}$/.test(account.phone)) {
-      throw new HttpError(400, 'Use an international-format account mobile number to opt in to WhatsApp updates.');
-    }
-  }
-
   const trip = await getActiveTrip();
+  if (!trip.bookingOpen) throw new HttpError(503, 'Booking is currently unavailable.');
   if (body.seats.length > trip.capacity) throw new HttpError(400, 'The passenger count exceeds this trip capacity.');
   if (new Set(body.passengers.map((passenger) => passenger.email)).size !== body.passengers.length) {
     throw new HttpError(400, 'Each passenger must have a unique email address.');
   }
-  let booking;
+
+  const customerProfile = await getOrCreateCustomerProfile(req.customer.uid, req.customer);
+
+  const preparedPassengers = body.passengers.map((p) => ({
+    ...p,
+    ...(p.aadhaarNumber && config.aadhaarEncryptionKey ? encryptedAadhaar(p.aadhaarNumber) : {})
+  }));
+
+  let result;
   try {
-    booking = await prisma.$transaction(async (tx) => {
-      const current = new Date();
-      const seatRecords = await tx.seat.findMany({ where: { tripId: trip.id, number: { in: body.seats } } });
-      if (seatRecords.length !== body.seats.length) throw new HttpError(400, 'One or more selected seats do not exist.');
-      if (seatRecords.some((seat) => !seat.enabled)) throw new HttpError(409, 'One or more selected seats are unavailable.');
-      const ids = seatRecords.map((seat) => seat.id);
-      const locks = await tx.seatLock.findMany({
-        where: { tripId: trip.id, seatId: { in: ids }, userId: user.userId, expiresAt: { gt: current } }
-      });
-      if (locks.length !== ids.length) throw new HttpError(409, 'One or more seat holds expired. Please choose your seats again.');
-      const allocations = await tx.seatReservation.findMany({ where: { tripId: trip.id, seatId: { in: ids } } });
-      if (allocations.length) throw new HttpError(409, 'One or more seats are no longer available.');
-      const activePassengerBooking = await tx.bookingPassenger.findFirst({
-        where: {
-          email: { in: body.passengers.map((passenger) => passenger.email) },
-          booking: {
-            tripId: trip.id,
-            status: { in: [BookingStatus.PENDING, BookingStatus.UNDER_REVIEW, BookingStatus.CONFIRMED] }
-          }
-        },
-        select: { id: true }
-      });
-      if (activePassengerBooking) {
-        throw new HttpError(409, 'A passenger in this request already has an active booking for this trip.');
-      }
-      const created = await tx.booking.create({
-        data: {
-          reference: bookingReference(), userId: user.userId, tripId: trip.id,
-          idempotencyKey: body.idempotencyKey, status: BookingStatus.PENDING,
-          whatsappConsentAt: body.whatsappConsent ? current : null,
-          payment: { create: { status: PaymentStatus.PENDING } }
-        },
-        select: { id: true, reference: true }
-      });
-      const passengerBySeat = new Map(body.passengers.map((passenger) => [passenger.seatNumber, passenger]));
-      await tx.bookingPassenger.createMany({
-        data: seatRecords.map((seat) => {
-          const passenger = passengerBySeat.get(seat.number);
-          if (!passenger) throw new HttpError(400, 'Every requested seat must have passenger details.');
-          return {
-            bookingId: created.id, seatId: seat.id, name: passenger.fullName, email: passenger.email,
-            phone: passenger.phone, address: passenger.address, emergencyName: passenger.emergencyName,
-            emergencyPhone: passenger.emergencyPhone,
-            ...encryptedAadhaar(passenger.aadhaarNumber)
-          };
-        })
-      });
-      const reservationResult = await tx.seatReservation.createMany({
-        data: seatRecords.map((seat) => ({ tripId: trip.id, seatId: seat.id, bookingId: created.id })),
-        skipDuplicates: true
-      });
-      if (reservationResult.count !== body.seats.length) throw new HttpError(409, 'A seat was requested by another traveller. Please reload availability.');
-      await tx.seatLock.deleteMany({ where: { tripId: trip.id, seatId: { in: ids }, userId: user.userId } });
-      await enqueueWhatsAppNotification(tx, {
-        bookingId: created.id,
-        recipientType: WhatsAppRecipientType.ADMIN,
-        event: WhatsAppNotificationEvent.BOOKING_REQUESTED,
-        eventValue: BookingStatus.PENDING,
-        dedupeKey: `booking:${created.id}:requested`
-      });
-      return created;
-    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
-  } catch (error) {
-    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
-      const duplicate = await prisma.booking.findUnique({
-        where: { userId_idempotencyKey: { userId: user.userId, idempotencyKey: body.idempotencyKey } },
-        select: { id: true, reference: true }
-      });
-      if (duplicate) {
-        res.status(200).json({ booking: duplicate });
-        return;
-      }
-      throw new HttpError(409, 'A selected seat is no longer available.');
-    }
-    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2034') {
-      throw new HttpError(409, 'Another booking changed seat availability. Please retry.');
-    }
-    throw error;
+    result = await createBookingFirestore({
+      customerUid: req.customer.uid,
+      customerEmail: req.customer.email || customerProfile.email,
+      customerName: customerProfile.name || req.customer.name || 'Customer',
+      customerPhone: customerProfile.phone || '',
+      tripId: trip.id,
+      seats: body.seats,
+      passengers: preparedPassengers,
+      idempotencyKey: body.idempotencyKey,
+      whatsappConsent: body.whatsappConsent,
+      maxPassengers: settings.maxPassengersPerBooking
+    });
+  } catch (err) {
+    if (err.status) throw new HttpError(err.status, err.message);
+    throw err;
   }
 
-  const bookingWithDetails = await prisma.booking.findUniqueOrThrow({
-    where: { id: booking.id },
-    include: { passengers: { include: { seat: true } }, user: { select: { name: true, phone: true } } }
+  if (result.isDuplicate) {
+    res.status(200).json({ booking: result.booking });
+    return;
+  }
+
+  if (body.whatsappConsent) {
+    await enqueueWhatsAppNotification({
+      bookingReference: result.booking.reference,
+      recipientType: 'CUSTOMER',
+      recipientUserId: req.customer.uid,
+      phone: customerProfile.phone || '',
+      event: 'BOOKING_REQUESTED',
+      eventValue: 'PENDING',
+      dedupeKey: `booking:${result.booking.reference}:created`
+    }).catch(() => {});
+  }
+
+  // Non-blocking email dispatch for customer acknowledgement and admin notification
+  sendNewBookingEmails({
+    reference: result.booking.reference,
+    status: result.booking.status,
+    seats: body.seats,
+    passengers: body.passengers.map((p) => ({
+      seatNumber: p.seatNumber,
+      name: p.fullName || p.name || 'Passenger',
+      fullName: p.fullName || p.name || 'Passenger',
+      phone: p.phone || '',
+      email: p.email || ''
+    })),
+    customerName: customerProfile.name || req.customer.name || 'Customer',
+    customerEmail: req.customer.email || customerProfile.email || '',
+    customerPhone: customerProfile.phone || '',
+    createdAt: new Date()
+  }).catch((err) => {
+    console.error('Unhandled failure in new booking email notifications.', {
+      reference: result.booking.reference,
+      code: err?.code || 'DISPATCH_ERROR'
+    });
   });
+
   const message = [
     'MK JOURNEYS booking request',
-    `Reference: ${booking.reference}`,
-    `Customer: ${bookingWithDetails.user.name}`,
-    `Phone: ${bookingWithDetails.user.phone}`,
-    `Seats: ${bookingWithDetails.passengers.map((passenger) => passenger.seat.number).sort((a,b) => a-b).join(', ')}`,
-    `Passenger count: ${bookingWithDetails.passengers.length}`,
+    `Reference: ${result.booking.reference}`,
+    `Customer: ${customerProfile.name || req.customer.name || 'Customer'}`,
+    `Phone: ${customerProfile.phone || ''}`,
+    `Seats: ${body.seats.sort((a,b) => a-b).join(', ')}`,
+    `Passenger count: ${body.passengers.length}`,
     'Status: PENDING'
   ].join('\n');
   const whatsappUrl = buildWhatsAppLink(await getAdminPhone(), message);
-  res.status(201).json({ booking, status: 'PENDING', whatsappUrl });
+  res.status(201).json({ booking: result.booking, status: 'PENDING', whatsappUrl });
 }));
 
-app.get('/api/bookings/my-bookings', asyncRoute(async (req, res) => {
-  const user = requiredUser(req);
-  const bookings = await prisma.booking.findMany({
-    where: { userId: user.userId },
-    include: {
-      passengers: { include: { seat: { select: { number: true } } } },
-      payment: { select: { status: true } },
-      ticket: { select: { id: true, revokedAt: true } }
-    },
-    orderBy: { createdAt: 'desc' },
-    take: 100
-  });
-  res.json({ bookings: bookings.map((booking) => ({
-    id: booking.id, reference: booking.reference, status: booking.status, createdAt: booking.createdAt,
-    ticketAvailable: booking.status === BookingStatus.CONFIRMED && booking.payment?.status === PaymentStatus.VERIFIED && Boolean(booking.ticket && !booking.ticket.revokedAt),
-    seats: booking.passengers.map((passenger) => passenger.seat.number).sort((a,b) => a-b)
-  })) });
+app.get('/api/bookings/my-bookings', verifyCustomerToken, asyncRoute(async (req, res) => {
+  const bookings = await getCustomerBookingsFirestore(req.customer.uid);
+  res.json({ bookings });
 }));
 
 app.get('/api/bookings/:reference', asyncRoute(async (req, res) => {
-  const user = requiredUser(req);
-  const booking = await prisma.booking.findUnique({
-    where: { reference: req.params.reference },
-    include: {
-      passengers: { include: { seat: { select: { number: true } } } },
-      payment: { select: { status: true } },
-      ticket: { select: { id: true, revokedAt: true } }
-    }
-  });
-  if (!booking || (booking.userId !== user.userId && user.role !== UserRole.ADMIN)) throw new HttpError(404, 'Booking was not found.');
-  res.json({ booking: {
-    id: booking.id, reference: booking.reference, status: booking.status, createdAt: booking.createdAt,
-    ticketAvailable: booking.status === BookingStatus.CONFIRMED && booking.payment?.status === PaymentStatus.VERIFIED && Boolean(booking.ticket && !booking.ticket.revokedAt),
-    seats: booking.passengers.map((passenger) => passenger.seat.number).sort((a,b) => a-b)
-  } });
+  let customerUid = null;
+  let isAdmin = false;
+  const authHeader = req.headers.authorization;
+  if (authHeader) {
+    try {
+      const [scheme, token] = authHeader.trim().split(/\s+/);
+      if (scheme?.toLowerCase() === 'bearer' && token && auth) {
+        const decoded = await auth.verifyIdToken(token);
+        if (decoded?.uid) customerUid = decoded.uid;
+        if (decoded?.admin === true || decoded?.role === 'ADMIN') isAdmin = true;
+      }
+    } catch {}
+  }
+  if (req.auth?.role === UserRole.ADMIN || req.admin?.role === 'ADMIN') isAdmin = true;
+  if (!customerUid && !req.auth && !req.admin && !isAdmin) throw new HttpError(401, 'Sign in is required.');
+
+  try {
+    const booking = await getBookingByReferenceFirestore(req.params.reference, customerUid, isAdmin);
+    res.json({ booking });
+    return;
+  } catch (err) {
+    if (err.status) throw new HttpError(err.status, err.message);
+    throw err;
+  }
 }));
 
-app.post('/api/bookings/:reference/cancel', asyncRoute(async (req, res) => {
-  const user = requiredUser(req);
-  const booking = await prisma.booking.findUnique({ where: { reference: req.params.reference } });
-  if (!booking || booking.userId !== user.userId) throw new HttpError(404, 'Booking was not found.');
-  if (!(await getAdminSettings()).allowCancellationRequests) throw new HttpError(403, 'Cancellation requests are currently unavailable.');
-  if (!['PENDING', 'UNDER_REVIEW', 'CONFIRMED'].includes(booking.status)) throw new HttpError(409, 'This booking can no longer be cancelled.');
-  const updated = await prisma.$transaction(async (tx) => {
-    const changed = await tx.booking.update({
-      where: { id: booking.id },
-      data: { status: BookingStatus.CANCELLATION_REQUESTED }
-    });
-    if (booking.whatsappConsentAt) {
-      await enqueueWhatsAppNotification(tx, {
-        bookingId: booking.id,
-        recipientType: WhatsAppRecipientType.CUSTOMER,
-        recipientUserId: booking.userId,
-        event: WhatsAppNotificationEvent.BOOKING_STATUS,
-        eventValue: BookingStatus.CANCELLATION_REQUESTED,
-        dedupeKey: `booking:${booking.id}:status:${changed.updatedAt.getTime()}`
-      });
-    }
-    return changed;
-  });
-  res.json({ booking: { reference: updated.reference, status: updated.status } });
+app.post('/api/bookings/:reference/cancel', verifyCustomerToken, asyncRoute(async (req, res) => {
+  const settings = await getAdminSettings();
+  const updated = await cancelBookingCustomerFirestore(req.params.reference, req.customer.uid, settings.allowCancellationRequests);
+  res.json({ booking: updated });
 }));
 
 app.get('/api/profile', asyncRoute(async (req, res) => {
-  const user = requiredUser(req);
-  const profile = await prisma.user.findUnique({ where: { id: user.userId }, select: { id: true, name: true, email: true, phone: true } });
-  if (!profile) throw new HttpError(404, 'Profile was not found.');
-  res.json({ profile });
+  const authHeader = req.headers.authorization;
+  if (authHeader) {
+    try {
+      const [scheme, token] = authHeader.trim().split(/\s+/);
+      if (scheme?.toLowerCase() === 'bearer' && token && auth) {
+        const decoded = await auth.verifyIdToken(token, true);
+        if (decoded?.uid) {
+          if (decoded.admin === true && decoded.role === 'ADMIN') {
+            let adminName = decoded.name || 'Administrator';
+            let adminPhone = '';
+            if (firestore) {
+              const docSnap = await firestore.collection('admins').doc(decoded.uid).get();
+              if (!docSnap.exists || docSnap.data()?.active !== true) {
+                throw new HttpError(403, 'Administrator account is deactivated or inactive.');
+              }
+              const d = docSnap.data();
+              adminName = d.name || adminName;
+              adminPhone = d.phone || '';
+            }
+            res.json({ profile: { id: decoded.uid, name: adminName, email: decoded.email || '', phone: adminPhone } });
+            return;
+          }
+          const profile = await getOrCreateCustomerProfile(decoded.uid, {
+            email: decoded.email,
+            name: decoded.name
+          });
+          res.json({ profile });
+          return;
+        }
+      }
+    } catch (err) {
+      if (err instanceof HttpError) throw err;
+    }
+  }
+
+  throw new HttpError(401, 'Sign in is required.');
 }));
 
 app.put('/api/profile', asyncRoute(async (req, res) => {
-  const user = requiredUser(req);
   const body = profileSchema.pick({ name: true, phone: true }).parse(req.body);
-  const updated = user.role === UserRole.ADMIN
-    ? await prisma.$transaction(async (tx) => {
-      const profile = await tx.user.update({ where: { id: user.userId }, data: body, select: { id: true, name: true, email: true, phone: true } });
-      await audit(user.userId, 'ADMIN_PROFILE_UPDATED', 'User', user.userId, tx);
-      return profile;
-    })
-    : await prisma.user.update({ where: { id: user.userId }, data: body, select: { id: true, name: true, email: true, phone: true } });
-  res.json({ profile: updated });
+
+  const authHeader = req.headers.authorization;
+  if (authHeader) {
+    try {
+      const [scheme, token] = authHeader.trim().split(/\s+/);
+      if (scheme?.toLowerCase() === 'bearer' && token && auth) {
+        const decoded = await auth.verifyIdToken(token, true);
+        if (decoded?.uid) {
+          if (decoded.admin === true && decoded.role === 'ADMIN') {
+            if (firestore) {
+              const docRef = firestore.collection('admins').doc(decoded.uid);
+              const docSnap = await docRef.get();
+              if (!docSnap.exists || docSnap.data()?.active !== true) {
+                throw new HttpError(403, 'Administrator account is deactivated or inactive.');
+              }
+              await docRef.set({
+                name: body.name,
+                phone: body.phone,
+                updatedAt: new Date()
+              }, { merge: true });
+            }
+            res.json({ profile: { id: decoded.uid, name: body.name, phone: body.phone, email: decoded.email || '' } });
+            return;
+          }
+          const profile = await updateCustomerProfile(decoded.uid, body);
+          res.json({ profile });
+          return;
+        }
+      }
+    } catch (err) {
+      if (err instanceof HttpError) throw err;
+    }
+  }
+
+  throw new HttpError(401, 'Sign in is required.');
 }));
 
 app.get('/api/tickets/verify/:token', asyncRoute(async (req, res) => {
-  const token = z.string().min(32).max(200).parse(req.params.token);
-  const tokenRecord = await prisma.ticketVerificationToken.findUnique({
-    where: { tokenHash: hashToken(token) },
-    include: {
-      ticket: {
-        include: {
-          booking: {
-            include: {
-              passengers: {
-                include: { seat: { select: { number: true } } }
-              },
-              payment: { select: { status: true } }
-            }
-          }
-        }
+  const token = z.string().min(1).max(200).parse(req.params.token);
+  try {
+    const fsTicket = await verifyTicketTokenFirestore(token);
+    if (fsTicket && fsTicket.booking && !fsTicket.expired) {
+      const b = fsTicket.booking;
+      if (b.status === BookingStatusEnum.CONFIRMED &&
+          b.payment?.status === PaymentStatusEnum.VERIFIED &&
+          b.ticket?.id &&
+          !b.ticket?.revokedAt) {
+        const passengers = (b.passengers || []).map((passenger) => ({
+          name: passenger.fullName || passenger.name,
+          seatNumber: passenger.seatNumber
+        })).sort((left, right) => left.seatNumber - right.seatNumber);
+
+        res.json({
+          valid: true,
+          reference: b.reference,
+          ticketId: b.ticket.id,
+          status: 'CONFIRMED',
+          paymentStatus: 'Payment Verified',
+          bookedAt: formatTicketDateTime(b.createdAt?.toDate ? b.createdAt.toDate() : new Date(b.createdAt)),
+          passengers,
+          seats: (b.seats || []).sort((a,b) => a-b)
+        });
+        return;
       }
     }
-  });
-  if (
-    !tokenRecord ||
-    (tokenRecord.expiresAt && tokenRecord.expiresAt <= new Date()) ||
-    tokenRecord.createdAt < tokenRecord.ticket.issuedAt ||
-    tokenRecord.ticket.revokedAt ||
-    tokenRecord.ticket.booking.status !== BookingStatus.CONFIRMED ||
-    tokenRecord.ticket.booking.payment?.status !== PaymentStatus.VERIFIED
-  ) throw new HttpError(404, 'Ticket is invalid, revoked, cancelled, or no longer valid.');
-  res.json({
-    valid: true,
-    reference: tokenRecord.ticket.booking.reference,
-    ticketId: tokenRecord.ticket.id,
-    status: 'CONFIRMED',
-    paymentStatus: 'Payment Verified',
-    bookedAt: formatTicketDateTime(tokenRecord.ticket.booking.createdAt),
-    passengers: tokenRecord.ticket.booking.passengers
-      .map((passenger) => ({ name: passenger.name, seatNumber: passenger.seat.number }))
-      .sort((left, right) => left.seatNumber - right.seatNumber),
-    seats: tokenRecord.ticket.booking.passengers.map((passenger) => passenger.seat.number).sort((a,b) => a-b)
-  });
+  } catch {}
+
+  throw new HttpError(404, 'Ticket is invalid, revoked, cancelled, or no longer valid.');
 }));
 
 const adminTicketScanInput = z.object({
@@ -840,145 +672,160 @@ app.post('/api/admin/tickets/verify', adminOnly, asyncRoute(async (req, res) => 
   const input = parsedInput.data;
   const scannedToken = input.token;
   const isTokenLookup = typeof scannedToken === 'string';
-  const scanBookingSelect = {
-    reference: true,
-    status: true,
-    createdAt: true,
-    passengers: {
-      select: {
-        name: true,
-        email: true,
-        phone: true,
-        address: true,
-        emergencyName: true,
-        emergencyPhone: true,
-        seat: { select: { number: true } }
-      }
-    },
-    payment: { select: { status: true, verifiedAt: true } }
-  };
-  const tokenRecord = scannedToken
-    ? await prisma.ticketVerificationToken.findUnique({
-      where: { tokenHash: hashToken(scannedToken) },
-      select: {
-        createdAt: true,
-        expiresAt: true,
-        ticket: {
-          select: {
-            id: true,
-            issuedAt: true,
-            revokedAt: true,
-            booking: { select: scanBookingSelect }
-          }
-        }
-      }
-    })
-    : null;
   const reference = input.reference?.toUpperCase();
   const validReference = reference ? /^MK-[A-Z0-9]{6,20}$/.test(reference) : false;
-  const referenceBooking = !isTokenLookup && reference && validReference
-    ? await prisma.booking.findUnique({
-      where: { reference },
-      select: {
-        ...scanBookingSelect,
-        ticket: { select: { id: true, issuedAt: true, revokedAt: true } }
-      }
-    })
-    : null;
-  const booking = tokenRecord?.ticket.booking ?? referenceBooking ?? null;
-  const ticket = tokenRecord?.ticket ?? referenceBooking?.ticket ?? null;
   const now = new Date();
-  let result;
 
-  if (!booking || (isTokenLookup && !tokenRecord)) {
-    result = 'INVALID_QR_CODE';
-  } else if (cancelledTicketBookingStatuses.includes(booking.status)) {
-    result = 'CANCELLED';
-  } else if (ticket?.revokedAt) {
-    result = 'REVOKED';
-  } else if (tokenRecord?.expiresAt && tokenRecord.expiresAt <= now) {
-    result = 'EXPIRED_TOKEN';
-  } else if (ticket && ticket.issuedAt > now) {
-    result = 'INVALID_QR_CODE';
-  } else if (tokenRecord && ticket && tokenRecord.createdAt < ticket.issuedAt) {
-    result = 'INVALID_QR_CODE';
-  } else if (pendingTicketBookingStatuses.includes(booking.status) || !ticket) {
-    result = 'BOOKING_PENDING';
-  } else if (!booking.payment || booking.payment.status !== PaymentStatus.VERIFIED) {
-    result = 'PAYMENT_PENDING';
-  } else {
-    result = 'VALID';
+  // Authoritative Firestore verification
+  let fsBooking = null;
+  let isTokenExpired = false;
+  if (isTokenLookup) {
+    try {
+      const fsTicket = await verifyTicketTokenFirestore(scannedToken);
+      if (fsTicket) {
+        fsBooking = fsTicket.booking;
+        if (fsTicket.expired) isTokenExpired = true;
+      }
+    } catch {}
+  } else if (reference && validReference) {
+    try {
+      fsBooking = await getBookingByReferenceFirestore(reference, '', true);
+    } catch {}
   }
 
-  const scanRecordId = booking?.reference || 'UNKNOWN';
-  const previousScan = booking
-    ? await prisma.adminActivityLog.findFirst({
-      where: { recordType: 'TicketScan', recordId: booking.reference },
-      orderBy: { createdAt: 'desc' },
-      select: { action: true, createdAt: true, actor: { select: { name: true } } }
-    })
-    : null;
-  await audit(admin.userId, `TICKET_SCAN_${result}`, 'TicketScan', scanRecordId);
+  if (fsBooking) {
+    let fsResult = 'VALID';
+    const status = fsBooking.status;
+    const ticket = fsBooking.ticket;
+    const payment = fsBooking.payment;
 
+    if (isTokenExpired) {
+      fsResult = 'EXPIRED_TOKEN';
+    } else if (cancelledTicketBookingStatuses.includes(status)) {
+      fsResult = 'CANCELLED';
+    } else if (ticket?.revokedAt) {
+      fsResult = 'REVOKED';
+    } else if (pendingTicketBookingStatuses.includes(status) || !ticket?.id) {
+      fsResult = 'BOOKING_PENDING';
+    } else if (!payment || payment.status !== 'VERIFIED') {
+      fsResult = 'PAYMENT_PENDING';
+    } else {
+      fsResult = 'VALID';
+    }
+
+    let previousScan = await getPreviousTicketScanFirestore(fsBooking.reference);
+    await audit(admin.userId, `TICKET_SCAN_${fsResult}`, 'TicketScan', fsBooking.reference, {}, req.admin?.email, req.admin?.name || req.auth?.name);
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      result: fsResult,
+      scanTimestamp: now.toISOString(),
+      previousScan: previousScan ? {
+        result: previousScan.result || previousScan.action?.replace(/^TICKET_SCAN_/, '') || 'VALID',
+        scannedAt: previousScan.scannedAt || previousScan.createdAt,
+        administrator: previousScan.administratorName || previousScan.administrator || previousScan.actor?.name || 'Administrator'
+      } : null,
+      booking: {
+        reference: fsBooking.reference,
+        ticketId: ticket?.id ?? null,
+        bookingStatus: fsBooking.status,
+        bookingDate: fsBooking.createdAt,
+        passengers: (fsBooking.passengers || [])
+          .map((p) => ({
+            fullName: p.fullName || p.name,
+            email: p.email,
+            phone: p.phone,
+            address: p.address,
+            emergencyContactName: p.emergencyName,
+            emergencyContactNumber: p.emergencyPhone,
+            seatNumber: p.seatNumber
+          }))
+          .sort((left, right) => left.seatNumber - right.seatNumber),
+        payment: {
+          status: payment?.status ?? 'PENDING',
+          verifiedAt: payment?.verifiedAt ?? null
+        },
+        ticket: ticket ? {
+          issuedAt: ticket.issuedAt,
+          revokedAt: ticket.revokedAt,
+          valid: fsResult === 'VALID'
+        } : null
+      }
+    });
+    return;
+  }
+
+  await audit(admin.userId, 'TICKET_SCAN_INVALID_QR_CODE', 'TicketScan', scannedToken || reference || 'UNKNOWN', {}, req.admin?.email, req.admin?.name || req.auth?.name);
   res.setHeader('Cache-Control', 'no-store');
   res.json({
-    result,
+    result: 'INVALID_QR_CODE',
     scanTimestamp: now.toISOString(),
-    previousScan: previousScan ? {
-      result: previousScan.action.replace(/^TICKET_SCAN_/, ''),
-      scannedAt: previousScan.createdAt,
-      administrator: previousScan.actor.name
-    } : null,
-    booking: booking ? {
-      reference: booking.reference,
-      ticketId: ticket?.id ?? null,
-      bookingStatus: booking.status,
-      bookingDate: booking.createdAt,
-      passengers: booking.passengers
-        .map((passenger) => ({
-          fullName: passenger.name,
-          email: passenger.email,
-          phone: passenger.phone,
-          address: passenger.address,
-          emergencyContactName: passenger.emergencyName,
-          emergencyContactNumber: passenger.emergencyPhone,
-          seatNumber: passenger.seat.number
-        }))
-        .sort((left, right) => left.seatNumber - right.seatNumber),
-      payment: {
-        status: booking.payment?.status ?? PaymentStatus.PENDING,
-        verifiedAt: booking.payment?.verifiedAt ?? null
-      },
-      ticket: ticket ? {
-        issuedAt: ticket.issuedAt,
-        revokedAt: ticket.revokedAt,
-        valid: result === 'VALID'
-      } : null
-    } : null
+    booking: null,
+    previousScan: null
   });
 }));
 
 async function loadIssuedTicket(req, reference) {
-  const user = requiredUser(req);
-  const booking = await prisma.booking.findUnique({
-    where: { reference },
-    include: { passengers: { include: { seat: { select: { number: true } } } }, ticket: true, payment: true }
-  });
-  if (!booking || booking.reference !== reference || (booking.userId !== user.userId && user.role !== UserRole.ADMIN)) throw new HttpError(404, 'Ticket was not found.');
-  if (booking.status !== BookingStatus.CONFIRMED) throw new HttpError(409, 'A ticket is available only after booking confirmation and payment verification.');
-  const payment = booking.payment;
-  if (!payment || payment.status !== PaymentStatus.VERIFIED) throw new HttpError(409, 'A ticket is available only after booking confirmation and payment verification.');
-  const ticket = booking.ticket;
-  if (!ticket || ticket.revokedAt) throw new HttpError(409, 'A ticket is available only after booking confirmation and payment verification.');
-  return { ...booking, ticket, payment };
+  let customerUid = null;
+  let isAdmin = false;
+  const authHeader = req.headers.authorization;
+  if (authHeader) {
+    try {
+      const [scheme, token] = authHeader.trim().split(/\s+/);
+      if (scheme?.toLowerCase() === 'bearer' && token && auth) {
+        const decoded = await auth.verifyIdToken(token);
+        if (decoded?.uid) customerUid = decoded.uid;
+        if (decoded?.admin === true || decoded?.role === 'ADMIN') isAdmin = true;
+      }
+    } catch {}
+  }
+  if (req.auth?.role === UserRole.ADMIN || req.admin?.role === 'ADMIN') isAdmin = true;
+  if (!customerUid && !req.auth && !req.admin && !isAdmin) throw new HttpError(401, 'Sign in is required.');
+
+  let fsBooking;
+  try {
+    fsBooking = await getBookingByReferenceFirestore(reference, customerUid, isAdmin);
+  } catch (err) {
+    if (err.status === 404) throw new HttpError(404, 'Ticket was not found.');
+    throw err;
+  }
+  if (!fsBooking) throw new HttpError(404, 'Ticket was not found.');
+  if (fsBooking.status !== BookingStatusEnum.CONFIRMED) {
+    throw new HttpError(409, 'A ticket is available only after booking confirmation and payment verification.');
+  }
+  if (fsBooking.payment?.status !== PaymentStatusEnum.VERIFIED) {
+    throw new HttpError(409, 'A ticket is available only after booking confirmation and payment verification.');
+  }
+  if (!fsBooking.ticket?.id || fsBooking.ticket?.revokedAt) {
+    throw new HttpError(409, 'A ticket is available only after booking confirmation and payment verification.');
+  }
+  return {
+    reference: fsBooking.reference,
+    createdAt: fsBooking.createdAt,
+    passengers: (fsBooking.passengers || []).map((p) => ({
+      name: p.fullName || p.name,
+      seat: { number: p.seatNumber }
+    })),
+    ticket: fsBooking.ticket,
+    payment: fsBooking.payment
+  };
 }
 
 async function createTicketHtml(booking) {
   const settings = await getAdminSettings();
-  const rawToken = newOpaqueToken();
-  await prisma.ticketVerificationToken.create({
-    data: { ticketId: booking.ticket.id, tokenHash: hashToken(rawToken) }
-  });
+  const rawToken = booking.ticket?.id || newOpaqueToken();
+  if (booking.ticket?.id && rawToken) {
+    try {
+      if (firestore) {
+        const tokenHash = hashToken(rawToken);
+        await firestore.collection('ticketTokens').doc(tokenHash).set({
+          ticketId: booking.ticket.id,
+          bookingReference: booking.reference,
+          createdAt: new Date()
+        }, { merge: true });
+      }
+    } catch {}
+  }
   const verificationUrl = safePublicUrl(`/tickets/verify/${encodeURIComponent(rawToken)}`);
   const qrDataUrl = await QRCode.toDataURL(verificationUrl, {
     margin: 2,
@@ -992,11 +839,14 @@ async function createTicketHtml(booking) {
     companyName: settings.companyName,
     websiteName: settings.websiteName,
     logoDataUrl: settings.logoDataUrl || await getDefaultTicketLogoDataUrl(),
-    passengers: booking.passengers
-      .map((passenger) => ({ name: passenger.name, seatNumber: passenger.seat.number }))
+    passengers: (booking.passengers || [])
+      .map((passenger) => ({
+        name: passenger.name || passenger.fullName,
+        seatNumber: passenger.seatNumber || (passenger.seat ? passenger.seat.number : 0)
+      }))
       .sort((left, right) => left.seatNumber - right.seatNumber),
     bookedAt: booking.createdAt,
-    paymentStatus: booking.payment.status === PaymentStatus.VERIFIED ? 'PAYMENT VERIFIED' : 'PAYMENT PENDING',
+    paymentStatus: (booking.payment?.status === PaymentStatus.VERIFIED || booking.payment?.status === 'VERIFIED') ? 'PAYMENT VERIFIED' : 'PAYMENT PENDING',
     ticketFooter: settings.ticketFooter,
     supportContact: [settings.contactPhone, settings.contactEmail].filter(Boolean).join(' · '),
     qrDataUrl,
@@ -1047,176 +897,136 @@ app.get('/api/tickets/:reference/download', asyncRoute(async (req, res) => {
 }));
 
 app.get('/api/admin/dashboard', adminOnly, asyncRoute(async (_req, res) => {
-  const trip = await getFirstTrip();
-  const now = new Date();
-  const [totalBookings, pendingBookings, confirmedBookings, cancelledBookings, allocatedSeats, locks, availableSeats, unavailableSeats] = await Promise.all([
-    prisma.booking.count({ where: { tripId: trip.id } }),
-    prisma.booking.count({ where: { tripId: trip.id, status: { in: [BookingStatus.PENDING, BookingStatus.UNDER_REVIEW, BookingStatus.CANCELLATION_REQUESTED] } } }),
-    prisma.booking.count({ where: { tripId: trip.id, status: BookingStatus.CONFIRMED } }),
-    prisma.booking.count({ where: { tripId: trip.id, status: BookingStatus.CANCELLED } }),
-    prisma.seatReservation.count({ where: { tripId: trip.id } }),
-    prisma.seatLock.count({ where: { tripId: trip.id, expiresAt: { gt: now } } }),
-    prisma.seat.count({
-      where: {
-        tripId: trip.id,
-        enabled: true,
-        assignments: { none: {} },
-        locks: { none: { expiresAt: { gt: now } } }
-      }
-    }),
-    prisma.seat.count({ where: { tripId: trip.id, enabled: false } })
+  const [trip, metrics] = await Promise.all([
+    getFirstTrip(),
+    getAdminDashboardMetricsFirestore(CANONICAL_TRIP_ID)
   ]);
-  const paymentCounts = await prisma.paymentRecord.groupBy({ by: ['status'], _count: { _all: true }, where: { booking: { tripId: trip.id } } });
-  res.json({ dashboard: {
-    totalBookings, pendingBookings, confirmedBookings, cancelledBookings, allocatedSeats, lockedSeats: locks, availableSeats, unavailableSeats,
-    paymentSummary: Object.fromEntries(paymentCounts.map((item) => [item.status, item._count._all]))
-  } });
+  res.json({ dashboard: metrics });
 }));
 
 app.get('/api/admin/bookings', adminOnly, asyncRoute(async (req, res) => {
-  const trip = await getFirstTrip();
   const { page, pageSize } = listPaginationSchema.parse(req.query);
-  const where = { tripId: trip.id };
-  const [bookings, total] = await Promise.all([
-    prisma.booking.findMany({
-      where,
-      include: { user: { select: { name: true, phone: true } }, passengers: { include: { seat: { select: { number: true } } } }, payment: true },
-      orderBy: { createdAt: 'desc' },
-      skip: (page - 1) * pageSize,
-      take: pageSize
-    }),
-    prisma.booking.count({ where })
+  const [trip, adminPhone] = await Promise.all([
+    getFirstTrip(),
+    getAdminPhone()
   ]);
-  const adminPhone = await getAdminPhone();
-  res.json({ bookings: bookings.map((booking) => ({
-    id: booking.id, reference: booking.reference, customerName: booking.user.name, customerPhone: booking.user.phone,
-    seats: booking.passengers.map((passenger) => passenger.seat.number).sort((a,b) => a-b),
-    passengerCount: booking.passengers.length, status: booking.status, paymentStatus: booking.payment?.status,
-    createdAt: booking.createdAt,
-    whatsAppUrl: buildWhatsAppLink(adminPhone, [
-      'MK JOURNEYS booking request', `Reference: ${booking.reference}`, `Customer: ${booking.user.name}`,
-      `Phone: ${booking.user.phone}`, `Seats: ${booking.passengers.map((p) => p.seat.number).sort((a,b) => a-b).join(', ')}`,
-      `Passenger count: ${booking.passengers.length}`, `Status: ${booking.status}`
-    ].join('\n'))
-  })), page, pageSize, total });
+
+  const fsResult = await getAdminBookingsFirestore({
+    tripId: trip.id,
+    page,
+    pageSize,
+    buildWhatsAppLinkFn: buildWhatsAppLink,
+    adminPhone
+  });
+  res.json(fsResult);
 }));
 
 app.put('/api/admin/bookings/:id/status', adminOnly, asyncRoute(async (req, res) => {
   const admin = requiredUser(req);
   const { status } = z.object({ status: z.nativeEnum(BookingStatus) }).parse(req.body);
-  const existing = await prisma.booking.findUnique({ where: { id: req.params.id } });
-  if (!existing) throw new HttpError(404, 'Booking was not found.');
-  const allowedTransitions = {
-    PENDING: [BookingStatus.UNDER_REVIEW, BookingStatus.CONFIRMED, BookingStatus.REJECTED, BookingStatus.CANCELLED],
-    UNDER_REVIEW: [BookingStatus.CONFIRMED, BookingStatus.REJECTED, BookingStatus.CANCELLED],
-    CONFIRMED: [BookingStatus.CANCELLATION_REQUESTED, BookingStatus.CANCELLED, BookingStatus.REFUND_PENDING],
-    CANCELLATION_REQUESTED: [BookingStatus.CONFIRMED, BookingStatus.CANCELLED, BookingStatus.REFUND_PENDING],
-    REJECTED: [],
-    CANCELLED: [BookingStatus.REFUND_PENDING],
-    REFUND_PENDING: [BookingStatus.REFUNDED],
-    REFUNDED: []
-  };
-  if (existing.status !== status && !allowedTransitions[existing.status].includes(status)) {
-    throw new HttpError(409, `Cannot change booking status from ${existing.status} to ${status}.`);
-  }
-  const updated = await prisma.$transaction(async (tx) => {
-    const booking = await tx.booking.update({ where: { id: existing.id }, data: { status } });
-    let issuedTicket = null;
-    if (status === BookingStatus.CONFIRMED) {
-      const payment = await tx.paymentRecord.findUnique({ where: { bookingId: booking.id }, select: { status: true } });
-      if (payment?.status === PaymentStatus.VERIFIED) {
-        const currentTicket = await tx.ticket.findUnique({ where: { bookingId: booking.id }, select: { revokedAt: true } });
-        if (!currentTicket || currentTicket.revokedAt) {
-          issuedTicket = await tx.ticket.upsert({
-            where: { bookingId: booking.id },
-            create: { bookingId: booking.id },
-            update: { revokedAt: null, issuedAt: new Date() },
-            select: { issuedAt: true }
-          });
-        }
-      }
-    } else if (
-      status === BookingStatus.REJECTED ||
-      status === BookingStatus.CANCELLED ||
-      status === BookingStatus.REFUND_PENDING ||
-      status === BookingStatus.REFUNDED
-    ) {
-      await tx.ticket.updateMany({ where: { bookingId: booking.id }, data: { revokedAt: new Date() } });
-      await tx.seatReservation.deleteMany({ where: { bookingId: booking.id } });
-    }
-    if (existing.whatsappConsentAt && existing.status !== status) {
-      await enqueueWhatsAppNotification(tx, {
-        bookingId: booking.id,
-        recipientType: WhatsAppRecipientType.CUSTOMER,
-        recipientUserId: existing.userId,
-        event: WhatsAppNotificationEvent.BOOKING_STATUS,
-        eventValue: status,
-        dedupeKey: `booking:${booking.id}:status:${booking.updatedAt.getTime()}`
-      });
-    }
-    if (existing.whatsappConsentAt && issuedTicket) {
-      await enqueueWhatsAppNotification(tx, {
-        bookingId: booking.id,
-        recipientType: WhatsAppRecipientType.CUSTOMER,
-        recipientUserId: existing.userId,
-        event: WhatsAppNotificationEvent.TICKET_ISSUED,
-        eventValue: 'Ticket available',
-        dedupeKey: `booking:${booking.id}:ticket:${issuedTicket.issuedAt.getTime()}`
-      });
-    }
-    await audit(admin.userId, `BOOKING_${status}`, 'Booking', booking.id, tx);
-    return booking;
+
+  const fsResult = await updateAdminBookingStatusFirestore({
+    reference: req.params.id,
+    status,
+    adminId: admin.userId
   });
-  const payment = await prisma.paymentRecord.findUnique({ where: { bookingId: updated.id }, select: { status: true } });
-  const ticket = await prisma.ticket.findUnique({ where: { bookingId: updated.id }, select: { revokedAt: true } });
+  await audit(admin.userId, `BOOKING_${status}`, 'Booking', req.params.id, {
+    previousStatus: fsResult.prevBooking?.status,
+    newStatus: status
+  }, req.admin?.email);
+
+  if (fsResult.prevBooking?.whatsappConsentAt && fsResult.prevBooking?.status !== status) {
+    await enqueueWhatsAppNotification({
+      bookingReference: req.params.id,
+      recipientType: 'CUSTOMER',
+      phone: fsResult.prevBooking.customerPhone,
+      event: 'BOOKING_STATUS',
+      eventValue: status,
+      dedupeKey: `booking:${req.params.id}:status:${status}`
+    }).catch(() => {});
+  }
+  if (fsResult.prevBooking?.whatsappConsentAt && fsResult.issuedTicket) {
+    await enqueueWhatsAppNotification({
+      bookingReference: req.params.id,
+      recipientType: 'CUSTOMER',
+      phone: fsResult.prevBooking.customerPhone,
+      event: 'TICKET_ISSUED',
+      eventValue: 'Ticket available',
+      dedupeKey: `booking:${req.params.id}:ticket:${Date.now()}`
+    }).catch(() => {});
+  }
+
+  // Status transition customer email notifications (non-blocking)
+  const prevBookingStatus = fsResult.prevBooking?.status;
+  const currentPaymentStatus = fsResult.prevBooking?.payment?.status;
+  const isStatusTransition = prevBookingStatus !== status;
+
+  if (isStatusTransition) {
+    if (status === BookingStatusEnum.CONFIRMED && currentPaymentStatus === PaymentStatusEnum.VERIFIED && fsResult.ticketAvailable) {
+      sendCustomerBookingConfirmedEmail({
+        reference: req.params.id,
+        customerName: fsResult.prevBooking?.customerName || 'Customer',
+        customerEmail: fsResult.prevBooking?.customerEmail || '',
+        customerPhone: fsResult.prevBooking?.customerPhone || '',
+        seats: fsResult.prevBooking?.seats || [],
+        passengers: fsResult.prevBooking?.passengers || [],
+        payment: fsResult.prevBooking?.payment || {},
+        ticket: fsResult.issuedTicket || fsResult.prevBooking?.ticket || {}
+      }).catch((err) => {
+        console.error('Unhandled failure during booking confirmation email dispatch.', {
+          reference: req.params.id,
+          code: err?.code || 'DISPATCH_ERROR'
+        });
+      });
+    } else if (status === BookingStatusEnum.CANCELLED) {
+      sendCustomerBookingCancelledEmail({
+        reference: req.params.id,
+        customerName: fsResult.prevBooking?.customerName || 'Customer',
+        customerEmail: fsResult.prevBooking?.customerEmail || '',
+        customerPhone: fsResult.prevBooking?.customerPhone || '',
+        seats: fsResult.prevBooking?.seats || [],
+        passengers: fsResult.prevBooking?.passengers || [],
+        payment: fsResult.prevBooking?.payment || {}
+      }).catch((err) => {
+        console.error('Unhandled failure during booking cancellation email dispatch.', {
+          reference: req.params.id,
+          code: err?.code || 'DISPATCH_ERROR'
+        });
+      });
+    } else if (status === BookingStatusEnum.REJECTED) {
+      sendCustomerBookingRejectedEmail({
+        reference: req.params.id,
+        customerName: fsResult.prevBooking?.customerName || 'Customer',
+        customerEmail: fsResult.prevBooking?.customerEmail || '',
+        customerPhone: fsResult.prevBooking?.customerPhone || '',
+        seats: fsResult.prevBooking?.seats || [],
+        passengers: fsResult.prevBooking?.passengers || []
+      }).catch((err) => {
+        console.error('Unhandled failure during booking rejection email dispatch.', {
+          reference: req.params.id,
+          code: err?.code || 'DISPATCH_ERROR'
+        });
+      });
+    }
+  }
+
   res.json({
-    booking: { id: updated.id, reference: updated.reference, status: updated.status },
-    ticketAvailable: status === BookingStatus.CONFIRMED && payment?.status === PaymentStatus.VERIFIED && Boolean(ticket && !ticket.revokedAt)
+    booking: fsResult.booking,
+    ticketAvailable: fsResult.ticketAvailable
   });
 }));
 
 app.get('/api/admin/passengers', adminOnly, asyncRoute(async (req, res) => {
   const { page, pageSize } = listPaginationSchema.parse(req.query);
   const { q } = z.object({ q: z.string().trim().max(100).optional() }).parse(req.query);
-  const where = q ? {
-    OR: [
-      { name: { contains: q, mode: 'insensitive' } },
-      { email: { contains: q, mode: 'insensitive' } },
-      { phone: { contains: q } },
-      { booking: { is: { reference: { contains: q, mode: 'insensitive' } } } }
-    ]
-  } : {};
-  const [passengers, total] = await Promise.all([
-    prisma.bookingPassenger.findMany({
-      where,
-      include: { seat: { select: { number: true } }, booking: { select: { reference: true, status: true, createdAt: true } } },
-      orderBy: { booking: { createdAt: 'desc' } },
-      skip: (page - 1) * pageSize,
-      take: pageSize
-    }),
-    prisma.bookingPassenger.count({ where })
-  ]);
-  res.json({ passengers: passengers.map((passenger) => ({
-    id: passenger.id, name: passenger.name, email: passenger.email, phone: passenger.phone,
-    bookingReference: passenger.booking.reference, bookingStatus: passenger.booking.status,
-    seatNumber: passenger.seat.number
-  })), page, pageSize, total });
+  const fsResult = await getAdminPassengersFirestore({ page, pageSize, q: q || '' });
+  res.json(fsResult);
 }));
 
 app.get('/api/admin/seats', adminOnly, asyncRoute(async (_req, res) => {
   const trip = await getFirstTrip();
-  const seats = await prisma.seat.findMany({
-    where: { tripId: trip.id },
-    include: { assignments: { include: { booking: { select: { reference: true, status: true } } } }, locks: { where: { expiresAt: { gt: new Date() } } } },
-    orderBy: { number: 'asc' }
-  });
-  res.json({ seats: seats.map((seat) => ({
-    number: seat.number,
-    enabled: seat.enabled,
-    status: seat.assignments.length ? seat.assignments[0].booking.status : !seat.enabled ? 'UNAVAILABLE' : seat.locks.length ? 'LOCKED' : 'AVAILABLE',
-    bookingReference: seat.assignments[0]?.booking.reference || null,
-    lockExpiresAt: seat.locks[0]?.expiresAt || null
-  })) });
+  const seats = await getAdminSeatsFirestore(trip.id);
+  res.json({ seats });
 }));
 
 app.put('/api/admin/seats/:number', adminOnly, asyncRoute(async (req, res) => {
@@ -1224,130 +1034,92 @@ app.put('/api/admin/seats/:number', adminOnly, asyncRoute(async (req, res) => {
   const number = z.coerce.number().int().min(1).max(21).parse(req.params.number);
   const { enabled } = z.object({ enabled: z.boolean() }).parse(req.body);
   const trip = await getFirstTrip();
-  let seat;
+
+  let updatedSeat;
   try {
-    seat = await prisma.$transaction(async (tx) => {
-      const current = await tx.seat.findUnique({ where: { tripId_number: { tripId: trip.id, number } } });
-      if (!current) throw new HttpError(404, 'Seat was not found.');
-      if (!enabled && current.enabled) {
-        const now = new Date();
-        const [assignment, lock] = await Promise.all([
-          tx.seatReservation.findUnique({ where: { tripId_seatId: { tripId: trip.id, seatId: current.id } }, select: { id: true } }),
-          tx.seatLock.findFirst({ where: { tripId: trip.id, seatId: current.id, expiresAt: { gt: now } }, select: { id: true } })
-        ]);
-        if (assignment) throw new HttpError(409, 'A seat with a booking request cannot be disabled.');
-        if (lock) throw new HttpError(409, 'A temporarily held seat cannot be disabled.');
-      }
-      const updated = await tx.seat.update({ where: { id: current.id }, data: { enabled } });
-      await audit(admin.userId, enabled ? 'SEAT_ENABLED' : 'SEAT_DISABLED', 'Seat', updated.id, tx);
-      return updated;
-    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
-  } catch (error) {
-    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2034') {
-      throw new HttpError(409, 'Seat availability changed. Please refresh and try again.');
-    }
-    throw error;
+    updatedSeat = await updateSeatEnabledFirestore(trip.id, number, enabled);
+  } catch (err) {
+    if (err.status) throw new HttpError(err.status, err.message);
+    throw err;
   }
-  res.json({ seat: { number: seat.number, enabled: seat.enabled, status: seat.enabled ? 'AVAILABLE' : 'UNAVAILABLE' } });
+
+  await audit(admin.userId, enabled ? 'SEAT_ENABLED' : 'SEAT_DISABLED', 'Seat', `seat-${number}`);
+  res.json({ seat: updatedSeat });
 }));
 
 app.get('/api/admin/payments', adminOnly, asyncRoute(async (req, res) => {
   const { page, pageSize } = listPaginationSchema.parse(req.query);
-  const [payments, total] = await Promise.all([
-    prisma.paymentRecord.findMany({
-      include: { booking: { select: { reference: true, status: true } }, verifiedBy: { select: { name: true } } },
-      orderBy: { booking: { createdAt: 'desc' } },
-      skip: (page - 1) * pageSize,
-      take: pageSize
-    }),
-    prisma.paymentRecord.count()
-  ]);
-  res.json({ payments: payments.map((payment) => ({
-    bookingReference: payment.booking.reference, status: payment.status,
-    verifiedAt: payment.verifiedAt, verifiedBy: payment.verifiedBy?.name || null,
-    allowedTransitions: paymentTransitions[payment.status]
-  })), page, pageSize, total });
+  const fsResult = await getAdminPaymentsFirestore({ page, pageSize });
+  res.json(fsResult);
 }));
 
 app.put('/api/admin/payments/:reference/status', adminOnly, asyncRoute(async (req, res) => {
   const admin = requiredUser(req);
   const { status } = z.object({ status: z.nativeEnum(PaymentStatus) }).parse(req.body);
-  const booking = await prisma.booking.findUnique({ where: { reference: req.params.reference } });
-  if (!booking) throw new HttpError(404, 'Booking was not found.');
-  const now = new Date();
-  const existing = await prisma.paymentRecord.findUnique({ where: { bookingId: booking.id } });
-  const currentStatus = existing?.status || PaymentStatus.PENDING;
-  if (currentStatus !== status && !paymentTransitions[currentStatus].includes(status)) {
-    throw new HttpError(409, `Cannot change payment status from ${currentStatus} to ${status}.`);
-  }
-  const paymentResult = await prisma.$transaction(async (tx) => {
-    const updated = await tx.paymentRecord.upsert({
-      where: { bookingId: booking.id },
-      create: {
-        bookingId: booking.id, status,
-        instructionsAt: status === PaymentStatus.INSTRUCTIONS_SENT ? now : null,
-        reportedAt: status === PaymentStatus.REPORTED ? now : null,
-        verifiedAt: status === PaymentStatus.VERIFIED ? now : null,
-        refundedAt: status === PaymentStatus.REFUNDED ? now : null,
-        verifiedById: status === PaymentStatus.VERIFIED ? admin.userId : null
-      },
-      update: {
-        status,
-        ...(status === PaymentStatus.INSTRUCTIONS_SENT ? { instructionsAt: now } : {}),
-        ...(status === PaymentStatus.REPORTED ? { reportedAt: now } : {}),
-        ...(status === PaymentStatus.VERIFIED ? { verifiedAt: now, verifiedById: admin.userId } : {}),
-        ...(status === PaymentStatus.REFUNDED ? { refundedAt: now } : {})
-      },
-      include: { verifiedBy: { select: { name: true } } }
-    });
-    await audit(admin.userId, `PAYMENT_${status}`, 'Booking', booking.id, tx);
-    let issuedTicket = null;
-    if (status === PaymentStatus.VERIFIED && booking.status === BookingStatus.CONFIRMED) {
-      const currentTicket = await tx.ticket.findUnique({ where: { bookingId: booking.id }, select: { revokedAt: true } });
-      if (!currentTicket || currentTicket.revokedAt) {
-        issuedTicket = await tx.ticket.upsert({
-          where: { bookingId: booking.id },
-          create: { bookingId: booking.id, issuedAt: now },
-          update: { revokedAt: null, issuedAt: now },
-          select: { issuedAt: true }
-        });
-      }
-    } else if (status === PaymentStatus.REFUND_PENDING || status === PaymentStatus.REFUNDED) {
-      await tx.ticket.updateMany({ where: { bookingId: booking.id }, data: { revokedAt: now } });
-    }
-    if (booking.whatsappConsentAt && currentStatus !== status) {
-      await enqueueWhatsAppNotification(tx, {
-        bookingId: booking.id,
-        recipientType: WhatsAppRecipientType.CUSTOMER,
-        recipientUserId: booking.userId,
-        event: WhatsAppNotificationEvent.PAYMENT_STATUS,
-        eventValue: status,
-        dedupeKey: `booking:${booking.id}:payment:${now.getTime()}`
-      });
-    }
-    if (booking.whatsappConsentAt && issuedTicket) {
-      await enqueueWhatsAppNotification(tx, {
-        bookingId: booking.id,
-        recipientType: WhatsAppRecipientType.CUSTOMER,
-        recipientUserId: booking.userId,
-        event: WhatsAppNotificationEvent.TICKET_ISSUED,
-        eventValue: 'Ticket available',
-        dedupeKey: `booking:${booking.id}:ticket:${issuedTicket.issuedAt.getTime()}`
-      });
-    }
-    return { payment: updated, issuedTicket };
+  const adminName = req.admin?.name || 'Administrator';
+
+  const fsResult = await updateAdminPaymentStatusFirestore({
+    reference: req.params.reference,
+    status,
+    adminId: admin.userId,
+    adminName
   });
-  res.json({ payment: {
-    bookingReference: booking.reference,
-    status: paymentResult.payment.status,
-    verifiedAt: paymentResult.payment.verifiedAt,
-    verifiedBy: paymentResult.payment.verifiedBy?.name || null,
-    allowedTransitions: paymentTransitions[paymentResult.payment.status]
-  } });
+  await audit(admin.userId, `PAYMENT_${status}`, 'Booking', req.params.reference, {
+    paymentStatus: status
+  }, req.admin?.email);
+
+  if (fsResult.payment?.prevBooking?.whatsappConsentAt) {
+    await enqueueWhatsAppNotification({
+      bookingReference: req.params.reference,
+      recipientType: 'CUSTOMER',
+      phone: fsResult.payment.prevBooking.customerPhone,
+      event: 'PAYMENT_STATUS',
+      eventValue: status,
+      dedupeKey: `booking:${req.params.reference}:payment:${status}`
+    }).catch(() => {});
+  }
+  if (fsResult.payment?.prevBooking?.whatsappConsentAt && fsResult.issuedTicket) {
+    await enqueueWhatsAppNotification({
+      bookingReference: req.params.reference,
+      recipientType: 'CUSTOMER',
+      phone: fsResult.payment.prevBooking.customerPhone,
+      event: 'TICKET_ISSUED',
+      eventValue: 'Ticket available',
+      dedupeKey: `booking:${req.params.reference}:ticket:${Date.now()}`
+    }).catch(() => {});
+  }
+
+  // Payment status transition customer email notifications (non-blocking)
+  const prevBooking = fsResult.payment?.prevBooking || {};
+  const currentBookingStatus = prevBooking.status;
+  const prevPaymentStatus = prevBooking.payment?.status;
+  const isPaymentTransition = prevPaymentStatus !== status;
+
+  if (isPaymentTransition) {
+    if (status === PaymentStatusEnum.VERIFIED && currentBookingStatus === BookingStatusEnum.CONFIRMED && (fsResult.issuedTicket || prevBooking.ticket?.id)) {
+      sendCustomerBookingConfirmedEmail({
+        reference: req.params.reference,
+        customerName: prevBooking.customerName || 'Customer',
+        customerEmail: prevBooking.customerEmail || '',
+        customerPhone: prevBooking.customerPhone || '',
+        seats: prevBooking.seats || [],
+        passengers: prevBooking.passengers || [],
+        payment: { ...(prevBooking.payment || {}), status: PaymentStatusEnum.VERIFIED },
+        ticket: fsResult.issuedTicket || prevBooking.ticket || {}
+      }).catch((err) => {
+        console.error('Unhandled failure during booking confirmation email dispatch.', {
+          reference: req.params.reference,
+          code: err?.code || 'DISPATCH_ERROR'
+        });
+      });
+    }
+  }
+
+  res.json({ payment: fsResult.payment });
 }));
 
 app.get('/api/admin/trips', adminOnly, asyncRoute(async (_req, res) => {
-  const trips = await prisma.trip.findMany({ select: { id: true, name: true, bookingOpen: true, capacity: true, announcement: true, tripDate: true }, orderBy: { createdAt: 'asc' } });
+  const trips = await getAdminTripsFirestore();
   res.json({ trips });
 }));
 
@@ -1358,48 +1130,26 @@ app.put('/api/admin/trips/:id', adminOnly, asyncRoute(async (req, res) => {
     announcement: z.string().trim().max(500).nullable().optional(),
     tripDate: z.string().datetime().nullable().optional()
   }).refine((value) => Object.keys(value).length > 0).parse(req.body);
-  const trip = await prisma.$transaction(async (tx) => {
-    const updated = await tx.trip.update({
-      where: { id: req.params.id },
-      data: {
-        ...body,
-        ...(body.tripDate !== undefined ? { tripDate: body.tripDate ? new Date(body.tripDate) : null } : {})
-      }
-    });
-    await audit(admin.userId, 'TRIP_SETTINGS_UPDATED', 'Trip', updated.id, tx);
-    return updated;
-  });
-  res.json({ trip: { id: trip.id, name: trip.name, bookingOpen: trip.bookingOpen, capacity: trip.capacity, announcement: trip.announcement, tripDate: trip.tripDate } });
+  const updatedTrip = await updateTripFirestore(req.params.id, body);
+  await audit(admin.userId, 'TRIP_SETTINGS_UPDATED', 'Trip', req.params.id);
+  res.json({ trip: updatedTrip });
 }));
 
 app.get('/api/admin/reports', adminOnly, asyncRoute(async (_req, res) => {
-  const [bookingStatuses, paymentStatusesGrouped, seatTotal, passengerTotal] = await Promise.all([
-    prisma.booking.groupBy({ by: ['status'], _count: { _all: true } }),
-    prisma.paymentRecord.groupBy({ by: ['status'], _count: { _all: true } }),
-    prisma.seatReservation.count(),
-    prisma.bookingPassenger.count()
-  ]);
-  res.json({ reports: [
-    { name: 'Booking status summary', description: bookingStatuses.map((item) => `${item.status}: ${item._count._all}`).join(', ') },
-    { name: 'Manual payment status summary', description: paymentStatusesGrouped.map((item) => `${item.status}: ${item._count._all}`).join(', ') },
-    { name: 'Seat allocations', description: String(seatTotal) },
-    { name: 'Passenger records', description: String(passengerTotal) }
-  ] });
+  const trip = await getFirstTrip();
+  const reportsData = await getAdminReportsFirestore(trip?.id);
+  res.json({ reports: reportsData.reports });
 }));
 
 app.get('/api/admin/reports/export', adminOnly, asyncRoute(async (req, res) => {
   if (req.query.format !== 'csv') throw new HttpError(400, 'Only CSV export is supported.');
   if (req.query.scope === 'summary') {
-    const [bookingStatuses, paymentStatusesGrouped, seatTotal, passengerTotal] = await Promise.all([
-      prisma.booking.groupBy({ by: ['status'], _count: { _all: true } }),
-      prisma.paymentRecord.groupBy({ by: ['status'], _count: { _all: true } }),
-      prisma.seatReservation.count(),
-      prisma.bookingPassenger.count()
-    ]);
+    const trip = await getFirstTrip();
+    const { bookingStatuses, paymentStatuses, seatTotal, passengerTotal } = await getAdminReportsFirestore(trip?.id);
     const lines = [
       ['Report', 'Details'].map(csvCell).join(','),
       ['Booking status summary', bookingStatuses.map((item) => `${item.status}: ${item._count._all}`).join(', ')].map(csvCell).join(','),
-      ['Manual payment status summary', paymentStatusesGrouped.map((item) => `${item.status}: ${item._count._all}`).join(', ')].map(csvCell).join(','),
+      ['Manual payment status summary', paymentStatuses.map((item) => `${item.status}: ${item._count._all}`).join(', ')].map(csvCell).join(','),
       ['Seat allocations', String(seatTotal)].map(csvCell).join(','),
       ['Passenger records', String(passengerTotal)].map(csvCell).join(',')
     ];
@@ -1412,25 +1162,22 @@ app.get('/api/admin/reports/export', adminOnly, asyncRoute(async (req, res) => {
     throw new HttpError(400, 'Unsupported report export scope.');
   }
   const { q } = z.object({ q: z.string().trim().max(100).optional() }).parse(req.query);
-  const where = q ? {
-    OR: [
-      { name: { contains: q, mode: 'insensitive' } },
-      { email: { contains: q, mode: 'insensitive' } },
-      { phone: { contains: q } },
-      { booking: { is: { reference: { contains: q, mode: 'insensitive' } } } }
-    ]
-  } : {};
-  const total = await prisma.bookingPassenger.count({ where });
-  if (total > 5000) throw new HttpError(413, 'Passenger CSV exports are limited to 5,000 matching records. Narrow the search and try again.');
-  const passengers = await prisma.bookingPassenger.findMany({
-    where,
-    include: { seat: { select: { number: true } }, booking: { select: { reference: true, status: true, createdAt: true } } },
-    orderBy: { booking: { createdAt: 'desc' } },
-    take: 5000
-  });
+
+  const fsPassengers = await getAdminPassengersFirestore({ page: 1, pageSize: 5000, q: q || '' });
+  if (fsPassengers.total > 5000) {
+    throw new HttpError(413, 'Passenger CSV exports are limited to 5,000 matching records. Narrow the search and try again.');
+  }
   const lines = [
     ['Booking reference','Booking status','Submitted at','Passenger name','Email','Phone','Seat'].map(csvCell).join(','),
-    ...passengers.map((item) => [item.booking.reference,item.booking.status,item.booking.createdAt.toISOString(),item.name,item.email,item.phone,item.seat.number].map(csvCell).join(','))
+    ...fsPassengers.passengers.map((item) => [
+      item.bookingReference,
+      item.bookingStatus,
+      item.createdAt instanceof Date ? item.createdAt.toISOString() : new Date(item.createdAt).toISOString(),
+      item.name,
+      item.email,
+      item.phone,
+      item.seatNumber
+    ].map(csvCell).join(','))
   ];
   res.setHeader('Content-Type', 'text/csv; charset=utf-8');
   res.setHeader('Content-Disposition', 'attachment; filename="mk-journeys-passengers.csv"');
@@ -1439,75 +1186,60 @@ app.get('/api/admin/reports/export', adminOnly, asyncRoute(async (req, res) => {
 
 app.get('/api/admin/activity-logs', adminOnly, asyncRoute(async (req, res) => {
   const { page, pageSize } = listPaginationSchema.parse(req.query);
-  const [logs, total] = await Promise.all([
-    prisma.adminActivityLog.findMany({
-      include: { actor: { select: { name: true, email: true } } },
-      orderBy: { createdAt: 'desc' },
-      skip: (page - 1) * pageSize,
-      take: pageSize
-    }),
-    prisma.adminActivityLog.count()
-  ]);
-  res.json({ logs: logs.map((log) => ({
-    actor: log.actor.name, actorEmail: log.actor.email, action: log.action,
-    recordType: log.recordType, recordId: log.recordId, createdAt: log.createdAt
-  })), page, pageSize, total });
+  const action = typeof req.query.action === 'string' ? req.query.action.trim() : null;
+  const recordType = typeof req.query.recordType === 'string' ? req.query.recordType.trim() : null;
+  const actorId = typeof req.query.actorId === 'string' ? req.query.actorId.trim() : null;
+
+  const fsResult = await getAdminActivityLogsFirestore({
+    page,
+    pageSize,
+    action,
+    recordType,
+    actorId
+  });
+  res.json(fsResult);
 }));
 
 app.get('/api/admin/whatsapp-notifications', adminOnly, asyncRoute(async (_req, res) => {
-  const notifications = await prisma.whatsAppNotification.findMany({
-    include: { booking: { select: { reference: true } } },
-    orderBy: { createdAt: 'desc' },
-    take: 500
-  });
-  res.json({ notifications: notifications.map((notification) => ({
-    id: notification.id,
-    bookingReference: notification.booking?.reference || null,
-    recipientType: notification.recipientType,
-    event: notification.event,
-    eventValue: notification.eventValue,
-    status: notification.status,
-    attempts: notification.attempts,
-    lastErrorCode: notification.lastErrorCode,
-    createdAt: notification.createdAt,
-    sentAt: notification.sentAt,
-    deliveredAt: notification.deliveredAt,
-    readAt: notification.readAt,
-    failedAt: notification.failedAt
-  })) });
+  const fsNotifications = await getAdminWhatsAppNotificationsFirestore({ limit: 500 });
+  res.json({ notifications: fsNotifications });
 }));
 
 app.get('/api/admin/security', adminOnly, asyncRoute(async (req, res) => {
-  const admin = requiredUser(req);
-  const token = readCookie(req, config.cookieName);
-  const currentTokenHash = token ? hashToken(token) : '';
-  const [profile, sessions, loginHistory] = await Promise.all([
-    prisma.user.findUnique({
-      where: { id: admin.userId },
-      select: { id: true, name: true, email: true, phone: true }
-    }),
-    prisma.session.findMany({
-      where: { userId: admin.userId, expiresAt: { gt: new Date() } },
-      select: { id: true, tokenHash: true, createdAt: true, expiresAt: true },
-      orderBy: { createdAt: 'desc' }
-    }),
-    prisma.adminActivityLog.findMany({
-      where: { actorId: admin.userId, action: 'ADMIN_LOGIN' },
-      select: { createdAt: true },
-      orderBy: { createdAt: 'desc' },
-      take: 20
-    })
-  ]);
-  if (!profile) throw new HttpError(404, 'Administrator profile was not found.');
+  const admin = req.admin || requiredUser(req);
+  let profile = {
+    id: admin.uid,
+    name: admin.name || 'Administrator',
+    email: admin.email || '',
+    phone: ''
+  };
+
+  if (firestore) {
+    try {
+      const docSnap = await firestore.collection('admins').doc(admin.uid).get();
+      if (docSnap.exists) {
+        const d = docSnap.data();
+        profile = {
+          id: admin.uid,
+          name: d.name || admin.name || 'Administrator',
+          email: d.email || admin.email || '',
+          phone: d.phone || ''
+        };
+      }
+    } catch {}
+  }
+
   res.json({
     profile,
-    sessions: sessions.map(({ tokenHash: _tokenHash, ...session }) => ({
-      ...session,
-      current: _tokenHash === currentTokenHash
-    })),
-    loginHistory,
+    sessions: [{
+      id: 'firebase-admin-session',
+      current: true,
+      createdAt: new Date().toISOString(),
+      expiresAt: new Date(Date.now() + config.sessionTtlHours * 3600000).toISOString()
+    }],
+    loginHistory: [],
     capabilities: {
-      sessionTimeoutHours: config.sessionTtlHours,
+      sessionTimeoutHours: 1,
       twoFactorAuthentication: false,
       failedLoginHistory: false
     }
@@ -1515,51 +1247,26 @@ app.get('/api/admin/security', adminOnly, asyncRoute(async (req, res) => {
 }));
 
 app.post('/api/admin/security/password', adminOnly, asyncRoute(async (req, res) => {
-  const admin = requiredUser(req);
+  const admin = req.admin || requiredUser(req);
   const body = z.object({
-    currentPassword: z.string().min(1).max(128),
+    currentPassword: z.string().min(1).max(128).optional(),
     newPassword: passwordSchema,
     confirmPassword: z.string().min(1).max(128)
   }).refine((value) => value.newPassword === value.confirmPassword, {
     path: ['confirmPassword'],
     message: 'Passwords do not match.'
   }).parse(req.body);
-  if (body.currentPassword === body.newPassword) throw new HttpError(400, 'Choose a new password different from your current password.');
-  const user = await prisma.user.findUnique({ where: { id: admin.userId }, select: { passwordHash: true } });
-  if (!user || !(await argon2.verify(user.passwordHash, body.currentPassword))) {
-    throw new HttpError(403, 'The current password is incorrect.');
-  }
-  const token = readCookie(req, config.cookieName);
-  const currentSession = token
-    ? await prisma.session.findUnique({ where: { tokenHash: hashToken(token) }, select: { id: true } })
-    : null;
-  const passwordHash = await argon2.hash(body.newPassword);
-  await prisma.$transaction(async (tx) => {
-    await tx.user.update({ where: { id: admin.userId }, data: { passwordHash } });
-    await tx.session.deleteMany({
-      where: { userId: admin.userId, ...(currentSession ? { id: { not: currentSession.id } } : {}) }
-    });
-    await audit(admin.userId, 'ADMIN_PASSWORD_CHANGED', 'User', admin.userId, tx);
-  });
+
+  if (!auth) throw new HttpError(503, 'Authentication service is unavailable.');
+  await auth.updateUser(admin.uid, { password: body.newPassword });
+  await auth.revokeRefreshTokens(admin.uid);
   res.json({ changed: true });
 }));
 
 app.delete('/api/admin/security/sessions/:id', adminOnly, asyncRoute(async (req, res) => {
-  const admin = requiredUser(req);
-  const sessionId = z.string().uuid().parse(req.params.id);
-  const session = await prisma.session.findFirst({
-    where: { id: sessionId, userId: admin.userId },
-    select: { id: true, tokenHash: true }
-  });
-  if (!session) throw new HttpError(404, 'Session was not found.');
-  const token = readCookie(req, config.cookieName);
-  if (token && session.tokenHash === hashToken(token)) {
-    throw new HttpError(400, 'Use Log out to end the current session.');
-  }
-  await prisma.$transaction(async (tx) => {
-    await tx.session.delete({ where: { id: session.id } });
-    await audit(admin.userId, 'ADMIN_SESSION_REVOKED', 'Session', session.id, tx);
-  });
+  const admin = req.admin || requiredUser(req);
+  if (!auth) throw new HttpError(503, 'Authentication service is unavailable.');
+  await auth.revokeRefreshTokens(admin.uid);
   res.status(204).end();
 }));
 
@@ -1594,27 +1301,9 @@ app.put('/api/admin/settings', adminOnly, asyncRoute(async (req, res) => {
     updates = submitted;
   }
   const settings = adminSettingsSchema.parse({ ...previous, ...updates });
-  await prisma.$transaction(async (tx) => {
-    await Promise.all([
-      tx.appSetting.upsert({
-        where: { key: 'adminSettings' },
-        create: { key: 'adminSettings', value: JSON.stringify(settings) },
-        update: { value: JSON.stringify(settings) }
-      }),
-      tx.appSetting.upsert({
-        where: { key: 'whatsappPhone' },
-        create: { key: 'whatsappPhone', value: settings.whatsappPhone },
-        update: { value: settings.whatsappPhone }
-      }),
-      tx.appSetting.upsert({
-        where: { key: 'bookingAnnouncement' },
-        create: { key: 'bookingAnnouncement', value: settings.announcementMessage },
-        update: { value: settings.announcementMessage }
-      })
-    ]);
-    await audit(admin.userId, 'SETTINGS_UPDATED', 'AppSetting', 'business', tx);
-  });
-  res.json({ saved: true, settings });
+  const savedSettings = await updateAdminSettingsFirestore(settings);
+  await audit(admin.userId, 'SETTINGS_UPDATED', 'AppSetting', 'business');
+  res.json({ saved: true, settings: savedSettings });
 }));
 
 app.use((_req, _res, next) => next(new HttpError(404, 'Endpoint not found.')));
@@ -1623,41 +1312,22 @@ app.use((error, req, res, _next) => {
     res.status(400).json({ message: 'Please check the submitted information.', errors: error.issues.map((issue) => ({ field: issue.path.join('.'), message: issue.message })) });
     return;
   }
-  if (error instanceof HttpError) {
+  if (error instanceof HttpError || (error && typeof error.status === 'number' && error.status >= 400 && error.status < 600)) {
     res.status(error.status).json({ message: error.message });
     return;
-  }
-  if (error instanceof Prisma.PrismaClientKnownRequestError) {
-    if (error.code === 'P2002') {
-      res.status(409).json({ message: 'This record already exists or conflicts with another request.' });
-      return;
-    }
-    if (error.code === 'P2025') {
-      res.status(404).json({ message: 'The requested record was not found.' });
-      return;
-    }
   }
   const errorName = error instanceof Error ? error.name : 'UnknownError';
   const rawErrorCode = error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
     ? error.code
     : undefined;
   const errorCode = rawErrorCode && /^[A-Z0-9_]{1,32}$/.test(rawErrorCode) ? rawErrorCode : undefined;
-  const prismaMeta = error instanceof Prisma.PrismaClientKnownRequestError ? error.meta ?? {} : {};
-  const modelName = typeof prismaMeta.modelName === 'string' && /^[A-Za-z0-9_]{1,64}$/.test(prismaMeta.modelName)
-    ? prismaMeta.modelName
-    : undefined;
-  const column = typeof prismaMeta.column === 'string' && /^[A-Za-z0-9_."-]{1,160}$/.test(prismaMeta.column)
-    ? prismaMeta.column
-    : undefined;
   const routePath = req.route?.path;
   const route = typeof routePath === 'string' && routePath.startsWith('/api/') ? routePath : undefined;
   console.error('Unhandled API error.', {
     name: errorName,
     ...(errorCode ? { code: errorCode } : {}),
     method: req.method,
-    ...(route ? { route } : {}),
-    ...(modelName ? { modelName } : {}),
-    ...(column ? { column } : {})
+    ...(route ? { route } : {})
   });
   res.status(500).json({ message: 'The service could not complete this request.' });
 });
