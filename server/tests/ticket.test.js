@@ -1,7 +1,68 @@
 import puppeteer from 'puppeteer';
 import QRCode from 'qrcode';
-import { describe, expect, it } from 'vitest';
-import { formatTicketDateTime, getDefaultTicketLogoDataUrl, renderTicketHtml } from '../src/ticket.js';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  clearTicketLogoCacheForTesting,
+  formatTicketDateTime,
+  getDefaultTicketLogoDataUrl,
+  renderTicketHtml,
+  resolveTicketLogoPath
+} from '../src/ticket.js';
+
+describe('ticket logo resolution and packaging', () => {
+  const originalEnv = { ...process.env };
+
+  afterEach(() => {
+    process.env = { ...originalEnv };
+    clearTicketLogoCacheForTesting();
+  });
+
+  it('resolves the real logo in local development', () => {
+    delete process.env.TICKET_LOGO_PATH;
+    delete process.env.LAMBDA_TASK_ROOT;
+
+    const logoPath = resolveTicketLogoPath();
+    expect(logoPath).toMatch(/public[\\/]images[\\/]mk-journeys-logo\.png$/);
+  });
+
+  it('resolves the packaged logo in Netlify serverless environment via LAMBDA_TASK_ROOT', () => {
+    // Point LAMBDA_TASK_ROOT to the repository root where public/images/mk-journeys-logo.png exists
+    const repoRoot = resolveTicketLogoPath().replace(/[\\/]public[\\/]images[\\/]mk-journeys-logo\.png$/, '');
+    process.env.LAMBDA_TASK_ROOT = repoRoot;
+    delete process.env.TICKET_LOGO_PATH;
+
+    const logoPath = resolveTicketLogoPath();
+    expect(logoPath).toBeDefined();
+    expect(logoPath).toContain('public');
+    expect(logoPath).toMatch(/mk-journeys-logo\.png$/);
+  });
+
+  it('generates a valid data:image/png;base64 URL with PNG magic signature', async () => {
+    clearTicketLogoCacheForTesting();
+    const dataUrl = await getDefaultTicketLogoDataUrl();
+    expect(dataUrl.startsWith('data:image/png;base64,')).toBe(true);
+
+    const base64Data = dataUrl.replace('data:image/png;base64,', '');
+    const buffer = Buffer.from(base64Data, 'base64');
+    // PNG signature: 0x89, 'P', 'N', 'G'
+    expect(buffer.subarray(0, 4).toString('hex')).toBe('89504e47');
+    expect(buffer.byteLength).toBeGreaterThan(100_000);
+  });
+
+  it('provides a clear, safe diagnostic error when the logo asset is missing', async () => {
+    clearTicketLogoCacheForTesting();
+    // Simulate non-existent logo via TICKET_LOGO_PATH for test isolation
+    process.env.TICKET_LOGO_PATH = 'C:\\nonexistent\\path\\to\\logo.png';
+
+    expect(() => {
+      resolveTicketLogoPath();
+    }).toThrow(/The default MK JOURNEYS ticket logo asset could not be found/);
+
+    await expect(getDefaultTicketLogoDataUrl()).rejects.toThrow(
+      /The default MK JOURNEYS ticket logo asset could not be found/
+    );
+  });
+});
 
 describe('dynamic ticket rendering', () => {
   it('formats booking timestamps in the configured timezone', () => {

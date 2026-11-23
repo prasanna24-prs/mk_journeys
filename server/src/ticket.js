@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { fileURLToPath } from 'node:url';
+import { resolve } from 'node:path';
 import { config } from './config.js';
 
 /** Shared with the PDF generator so paper size always matches the layout. */
@@ -11,15 +11,39 @@ const TICKET_PASSENGER_ROW_PX = 58; // must match .passenger min-height + border
 
 let defaultTicketLogo;
 
+export function clearTicketLogoCacheForTesting() {
+  defaultTicketLogo = null;
+}
+
+export function resolveTicketLogoPath() {
+  if (process.env.TICKET_LOGO_PATH) {
+    if (existsSync(process.env.TICKET_LOGO_PATH)) {
+      return process.env.TICKET_LOGO_PATH;
+    }
+    throw new Error('The default MK JOURNEYS ticket logo asset could not be found at candidate paths.');
+  }
+
+  const candidates = [
+    process.env.LAMBDA_TASK_ROOT ? resolve(process.env.LAMBDA_TASK_ROOT, 'public/images/mk-journeys-logo.png') : null,
+    resolve(process.cwd(), 'public/images/mk-journeys-logo.png'),
+    resolve(process.cwd(), '../public/images/mk-journeys-logo.png'),
+    resolve(process.cwd(), '../../public/images/mk-journeys-logo.png'),
+    typeof __dirname !== 'undefined' ? resolve(__dirname, 'public/images/mk-journeys-logo.png') : null,
+    typeof __dirname !== 'undefined' ? resolve(__dirname, '../public/images/mk-journeys-logo.png') : null,
+    typeof __dirname !== 'undefined' ? resolve(__dirname, '../../public/images/mk-journeys-logo.png') : null
+  ].filter(Boolean);
+
+  const assetPath = candidates.find(existsSync);
+  if (!assetPath) {
+    throw new Error('The default MK JOURNEYS ticket logo asset could not be found at candidate paths.');
+  }
+  return assetPath;
+}
+
 export function getDefaultTicketLogoDataUrl() {
   if (!defaultTicketLogo) {
     defaultTicketLogo = (async () => {
-      const candidates = [
-        fileURLToPath(new URL('../../public/images/mk-journeys-logo.png', import.meta.url)),
-        fileURLToPath(new URL('../../../public/images/mk-journeys-logo.png', import.meta.url))
-      ];
-      const assetPath = candidates.find(existsSync);
-      if (!assetPath) throw new Error('The default MK JOURNEYS ticket logo asset could not be found.');
+      const assetPath = resolveTicketLogoPath();
       const image = await readFile(assetPath);
       return `data:image/png;base64,${image.toString('base64')}`;
     })();

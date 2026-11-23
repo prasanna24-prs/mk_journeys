@@ -3,13 +3,15 @@
   publish = "dist"
 
 [build.environment]
-  NODE_VERSION = "22"
+  NODE_VERSION = "24"
   PUPPETEER_SKIP_CHROMIUM_DOWNLOAD = "true"
+  SECRETS_SCAN_OMIT_KEYS = "ADMIN_EMAIL,MAIL_FROM,SMTP_USER"
 
 [functions]
   directory = "netlify/functions"
   node_bundler = "esbuild"
   external_node_modules = ["@sparticuz/chromium-min"]
+  included_files = ["public/images/mk-journeys-logo.png"]
 
 # Direct API requests to the Express serverless function
 [[redirects]]
