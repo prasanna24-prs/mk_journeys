@@ -2,9 +2,14 @@
   command = "npm run build"
   publish = "dist"
 
+[build.environment]
+  NODE_VERSION = "22"
+  PUPPETEER_SKIP_CHROMIUM_DOWNLOAD = "true"
+
 [functions]
   directory = "netlify/functions"
   node_bundler = "esbuild"
+  external_node_modules = ["@sparticuz/chromium-min"]
 
 # Direct API requests to the Express serverless function
 [[redirects]]

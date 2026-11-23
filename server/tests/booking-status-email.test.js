@@ -357,8 +357,113 @@ emulatorDescribe('Stage 4: Booking Approval, Payment Verification & Status Email
     expect(res.status).toBe(200);
     expect(res.body.booking.status).toBe('CONFIRMED');
 
-    await new Promise((r) => setTimeout(r, 100));
+    // Awaited dispatch guarantees sendMail was already invoked before response completed
     expect(sendMail).toHaveBeenCalled();
+    expect(errorSpy).toHaveBeenCalled();
+  });
+
+  it('deterministically proves status transition response waits for email promise to settle (deferred resolution and rejection)', async () => {
+    const ref = `MK-STATUS-AWAIT-${Date.now()}`;
+    await seedTestBooking(ref, { status: 'PENDING', paymentStatus: 'VERIFIED', seatNumber: 13 });
+
+    // Scenario A: Resolution deferred
+    let resolveSendMailInvoked;
+    const sendMailInvokedPromise = new Promise((resolve) => {
+      resolveSendMailInvoked = resolve;
+    });
+
+    let resolveStatusEmail;
+    const pendingStatusPromise = new Promise((resolve) => {
+      resolveStatusEmail = resolve;
+    });
+
+    sendMail.mockImplementation(() => {
+      if (resolveSendMailInvoked) resolveSendMailInvoked();
+      return pendingStatusPromise;
+    });
+
+    let statusResponseSettled = false;
+    let statusResponseResult = null;
+
+    const statusReqPromise = request(app)
+      .put(`/api/admin/bookings/${ref}/status`)
+      .set('Origin', origin)
+      .set('Authorization', adminAuth)
+      .send({ status: 'CONFIRMED' })
+      .then((res) => {
+        statusResponseSettled = true;
+        statusResponseResult = res;
+        return res;
+      });
+
+    // Wait deterministically until sendMail is entered
+    await sendMailInvokedPromise;
+
+    // Verify response has NOT completed while email remains pending
+    expect(statusResponseSettled).toBe(false);
+    expect(statusResponseResult).toBeNull();
+    expect(sendMail).toHaveBeenCalled();
+
+    // Resolve email
+    resolveStatusEmail({ messageId: 'status-resolved-id' });
+
+    const statusRes = await statusReqPromise;
+    expect(statusResponseSettled).toBe(true);
+    expect(statusRes.status).toBe(200);
+    expect(statusRes.body.booking.status).toBe('CONFIRMED');
+
+    const confirmedDoc = await firestore.collection('bookings').doc(ref).get();
+    expect(confirmedDoc.data().status).toBe('CONFIRMED');
+
+    // Scenario B: Rejection deferred
+    const ref2 = `MK-STATUS-REJ-AWAIT-${Date.now()}`;
+    await seedTestBooking(ref2, { status: 'PENDING', paymentStatus: 'VERIFIED', seatNumber: 14 });
+
+    let resolveRejectSendMailInvoked;
+    const rejectSendMailInvokedPromise = new Promise((resolve) => {
+      resolveRejectSendMailInvoked = resolve;
+    });
+
+    let rejectStatusEmail;
+    const pendingRejectPromise = new Promise((_, reject) => {
+      rejectStatusEmail = reject;
+    });
+
+    sendMail.mockImplementation(() => {
+      if (resolveRejectSendMailInvoked) resolveRejectSendMailInvoked();
+      return pendingRejectPromise;
+    });
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    let rejResponseSettled = false;
+    let rejResponseResult = null;
+
+    const rejReqPromise = request(app)
+      .put(`/api/admin/bookings/${ref2}/status`)
+      .set('Origin', origin)
+      .set('Authorization', adminAuth)
+      .send({ status: 'CONFIRMED' })
+      .then((res) => {
+        rejResponseSettled = true;
+        rejResponseResult = res;
+        return res;
+      });
+
+    // Wait deterministically until sendMail is entered
+    await rejectSendMailInvokedPromise;
+
+    expect(rejResponseSettled).toBe(false);
+    expect(rejResponseResult).toBeNull();
+
+    rejectStatusEmail(Object.assign(new Error('SMTP timeout'), { code: 'ETIMEDOUT' }));
+
+    const rejRes = await rejReqPromise;
+    expect(rejResponseSettled).toBe(true);
+    expect(rejRes.status).toBe(200);
+    expect(rejRes.body.booking.status).toBe('CONFIRMED');
+
+    const confirmedDoc2 = await firestore.collection('bookings').doc(ref2).get();
+    expect(confirmedDoc2.data().status).toBe('CONFIRMED');
     expect(errorSpy).toHaveBeenCalled();
   });
 

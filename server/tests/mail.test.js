@@ -95,6 +95,18 @@ describe('SMTP email delivery and configuration', () => {
     expect(createTransport).toHaveBeenCalledTimes(2);
   });
 
+  it('configures bounded serverless timeouts on the Nodemailer transporter (5s connection, 5s greeting, 7s socket)', async () => {
+    const { getTransporter, resetMailTransporter } = await import('../src/mail.js');
+    resetMailTransporter();
+    getTransporter();
+
+    expect(createTransport).toHaveBeenCalledWith(expect.objectContaining({
+      connectionTimeout: 5_000,
+      greetingTimeout: 5_000,
+      socketTimeout: 7_000
+    }));
+  });
+
   it('successfully verifies the SMTP connection when transport.verify succeeds', async () => {
     const { verifySmtpConnection } = await import('../src/mail.js');
     const result = await verifySmtpConnection();
@@ -370,6 +382,61 @@ describe('SMTP email delivery and configuration', () => {
       expect(sendMail).toHaveBeenCalledTimes(2);
       expect(outcome.customer).toEqual({ success: true, messageId: 'cust-msg-id' });
       expect(outcome.admin).toEqual({ success: false, error: 'ECONNREFUSED' });
+    });
+
+    it('starts both sends concurrently, does not finish aggregator until both settle, isolates failures, and logs errors', async () => {
+      const { sendNewBookingEmails } = await import('../src/mail.js');
+
+      let resolveCust, rejectAdmin;
+      const custPromise = new Promise((resolve) => { resolveCust = resolve; });
+      const adminPromise = new Promise((_, reject) => { rejectAdmin = reject; });
+
+      sendMail
+        .mockImplementationOnce(() => custPromise)
+        .mockImplementationOnce(() => adminPromise);
+
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+      let aggregatorSettled = false;
+      const aggregatorPromise = sendNewBookingEmails(booking).then((res) => {
+        aggregatorSettled = true;
+        return res;
+      });
+
+      // 1. Verify both customer and admin sends are immediately started
+      expect(sendMail).toHaveBeenCalledTimes(2);
+
+      for (let i = 0; i < 5; i++) {
+        await Promise.resolve();
+      }
+
+      // 2. Verify aggregator does NOT finish while either send remains pending
+      expect(aggregatorSettled).toBe(false);
+
+      // Settle customer send (success)
+      resolveCust({ messageId: 'cust-msg-resolved' });
+      for (let i = 0; i < 5; i++) {
+        await Promise.resolve();
+      }
+      // Still not finished because admin send is pending
+      expect(aggregatorSettled).toBe(false);
+
+      // Settle admin send (failure)
+      rejectAdmin(Object.assign(new Error('Admin SMTP down'), { code: 'ETIMEDOUT' }));
+
+      // 3. Verify aggregator settles once both are complete
+      const outcome = await aggregatorPromise;
+      expect(aggregatorSettled).toBe(true);
+
+      // 4. Verify failure isolation: customer succeeded, admin failed
+      expect(outcome.customer).toEqual({ success: true, messageId: 'cust-msg-resolved' });
+      expect(outcome.admin).toEqual({ success: false, error: 'ETIMEDOUT' });
+
+      // 5. Confirm failure was observable and logged to console.error
+      expect(errorSpy).toHaveBeenCalledWith(
+        'Administrator booking email delivery failed.',
+        expect.objectContaining({ reference: booking.reference, code: 'ETIMEDOUT' })
+      );
     });
   });
 

@@ -380,6 +380,172 @@ emulatorDescribe('Stage 3: New Booking Email Notifications (E2E Integration)', (
     expect(warnSpy).toHaveBeenCalled();
   });
 
+  it('deterministically proves HTTP response waits for email promise to settle (deferred resolution and rejection)', async () => {
+    const custUid = `cust-booking-email-await-${Date.now()}-${randomUUID().slice(0, 8)}`;
+    const custAuth = `Bearer token-${custUid}`;
+    const seatNumber = 17;
+
+    await cleanSeat(seatNumber);
+    await firestore.collection('userTripLocks').doc(`${CANONICAL_TRIP_ID}_${custUid}`).delete().catch(() => {});
+
+    const lockRes = await request(app)
+      .post('/api/seats/lock')
+      .set('Origin', origin)
+      .set('Authorization', custAuth)
+      .send({ seatNumber });
+    expect(lockRes.status).toBe(200);
+
+    // Scenario A: Email operation remains pending -> verify response has NOT completed -> resolve -> verify 201 response
+    let resolveSendMailInvoked;
+    const sendMailInvokedPromise = new Promise((resolve) => {
+      resolveSendMailInvoked = resolve;
+    });
+
+    let resolveEmail;
+    const pendingEmailPromise = new Promise((resolve) => {
+      resolveEmail = resolve;
+    });
+
+    sendMail.mockImplementation(() => {
+      if (resolveSendMailInvoked) resolveSendMailInvoked();
+      return pendingEmailPromise;
+    });
+
+    const idempotencyKey = `idemp-await-${Date.now()}-${randomUUID()}`;
+    const passengerEmail = `pass-${randomUUID()}@example.test`;
+
+    let responseSettled = false;
+    let responseResult = null;
+
+    const requestPromise = request(app)
+      .post('/api/bookings')
+      .set('Origin', origin)
+      .set('Authorization', custAuth)
+      .send({
+        seats: [seatNumber],
+        passengers: [{
+          seatNumber,
+          fullName: 'Awaited Passenger',
+          email: passengerEmail,
+          phone: randomPhone(),
+          address: 'Bengaluru',
+          emergencyName: 'Contact',
+          emergencyPhone: randomPhone()
+        }],
+        idempotencyKey,
+        whatsappConsent: false
+      })
+      .then((res) => {
+        responseSettled = true;
+        responseResult = res;
+        return res;
+      });
+
+    // Wait deterministically until sendMail is entered
+    await sendMailInvokedPromise;
+
+    // 1. Verify response has NOT completed while email remains pending
+    expect(responseSettled).toBe(false);
+    expect(responseResult).toBeNull();
+    expect(sendMail).toHaveBeenCalled();
+
+    // 2. Resolve email promise
+    resolveEmail({ messageId: 'mock-resolved-id' });
+
+    // 3. Await HTTP request completion and verify HTTP 201 response
+    const bookingRes = await requestPromise;
+    expect(responseSettled).toBe(true);
+    expect(bookingRes.status).toBe(201);
+    expect(bookingRes.body.booking.reference).toBeDefined();
+
+    // 4. Verify Firestore booking document is committed
+    const bookingDoc = await firestore.collection('bookings').doc(bookingRes.body.booking.reference).get();
+    expect(bookingDoc.exists).toBe(true);
+    expect(bookingDoc.data().status).toBe('PENDING');
+
+    // Scenario B: Repeat with email rejection -> verify response waits -> reject -> verify original successful 201 preserved
+    const seatNumber2 = 18;
+    await cleanSeat(seatNumber2);
+    await firestore.collection('userTripLocks').doc(`${CANONICAL_TRIP_ID}_${custUid}`).delete().catch(() => {});
+
+    const lockRes2 = await request(app)
+      .post('/api/seats/lock')
+      .set('Origin', origin)
+      .set('Authorization', custAuth)
+      .send({ seatNumber: seatNumber2 });
+    expect(lockRes2.status).toBe(200);
+
+    let resolveRejectSendMailInvoked;
+    const rejectSendMailInvokedPromise = new Promise((resolve) => {
+      resolveRejectSendMailInvoked = resolve;
+    });
+
+    let rejectEmail;
+    const pendingRejectPromise = new Promise((_, reject) => {
+      rejectEmail = reject;
+    });
+
+    sendMail.mockImplementation(() => {
+      if (resolveRejectSendMailInvoked) resolveRejectSendMailInvoked();
+      return pendingRejectPromise;
+    });
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    let rejectResponseSettled = false;
+    let rejectResponseResult = null;
+
+    const idempotencyKey2 = `idemp-reject-${Date.now()}-${randomUUID()}`;
+    const passengerEmail2 = `pass-${randomUUID()}@example.test`;
+
+    const rejectRequestPromise = request(app)
+      .post('/api/bookings')
+      .set('Origin', origin)
+      .set('Authorization', custAuth)
+      .send({
+        seats: [seatNumber2],
+        passengers: [{
+          seatNumber: seatNumber2,
+          fullName: 'Reject Passenger',
+          email: passengerEmail2,
+          phone: randomPhone(),
+          address: 'Bengaluru',
+          emergencyName: 'Contact',
+          emergencyPhone: randomPhone()
+        }],
+        idempotencyKey: idempotencyKey2,
+        whatsappConsent: false
+      })
+      .then((res) => {
+        rejectResponseSettled = true;
+        rejectResponseResult = res;
+        return res;
+      });
+
+    // Wait deterministically until sendMail is entered
+    await rejectSendMailInvokedPromise;
+
+    // Verify response has NOT completed while email remains pending
+    expect(rejectResponseSettled).toBe(false);
+    expect(rejectResponseResult).toBeNull();
+
+    // Reject the email promise with simulated SMTP error
+    rejectEmail(Object.assign(new Error('Simulated SMTP drop'), { code: 'ECONNRESET' }));
+
+    // Await HTTP request completion
+    const rejectBookingRes = await rejectRequestPromise;
+    expect(rejectResponseSettled).toBe(true);
+    expect(rejectBookingRes.status).toBe(201);
+    expect(rejectBookingRes.body.booking.reference).toBeDefined();
+
+    // Verify Firestore booking document is committed (no rollback)
+    const bookingDoc2 = await firestore.collection('bookings').doc(rejectBookingRes.body.booking.reference).get();
+    expect(bookingDoc2.exists).toBe(true);
+    expect(bookingDoc2.data().status).toBe('PENDING');
+
+    // Confirm error was logged
+    expect(errorSpy).toHaveBeenCalled();
+  });
+
   it('does not create any database records for email deduplication', async () => {
     const collections = await firestore.listCollections();
     const collectionIds = collections.map((col) => col.id);

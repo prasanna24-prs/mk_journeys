@@ -3,7 +3,7 @@ import cors from 'cors';
 import express from 'express';
 import { rateLimit } from 'express-rate-limit';
 import helmet from 'helmet';
-import puppeteer from 'puppeteer';
+import { generateTicketPdf } from './pdf.js';
 import QRCode from 'qrcode';
 import { z } from 'zod';
 import { config, hasMailConfiguration, hasWhatsAppConfiguration } from './config.js';
@@ -459,28 +459,30 @@ app.post('/api/bookings', bookingLimiter, verifyCustomerToken, asyncRoute(async 
     }).catch(() => {});
   }
 
-  // Non-blocking email dispatch for customer acknowledgement and admin notification
-  sendNewBookingEmails({
-    reference: result.booking.reference,
-    status: result.booking.status,
-    seats: body.seats,
-    passengers: body.passengers.map((p) => ({
-      seatNumber: p.seatNumber,
-      name: p.fullName || p.name || 'Passenger',
-      fullName: p.fullName || p.name || 'Passenger',
-      phone: p.phone || '',
-      email: p.email || ''
-    })),
-    customerName: customerProfile.name || req.customer.name || 'Customer',
-    customerEmail: req.customer.email || customerProfile.email || '',
-    customerPhone: customerProfile.phone || '',
-    createdAt: new Date()
-  }).catch((err) => {
+  // Safe awaited email dispatch for customer acknowledgement and admin notification
+  try {
+    await sendNewBookingEmails({
+      reference: result.booking.reference,
+      status: result.booking.status,
+      seats: body.seats,
+      passengers: body.passengers.map((p) => ({
+        seatNumber: p.seatNumber,
+        name: p.fullName || p.name || 'Passenger',
+        fullName: p.fullName || p.name || 'Passenger',
+        phone: p.phone || '',
+        email: p.email || ''
+      })),
+      customerName: customerProfile.name || req.customer.name || 'Customer',
+      customerEmail: req.customer.email || customerProfile.email || '',
+      customerPhone: customerProfile.phone || '',
+      createdAt: new Date()
+    });
+  } catch (err) {
     console.error('Unhandled failure in new booking email notifications.', {
       reference: result.booking.reference,
       code: err?.code || 'DISPATCH_ERROR'
     });
-  });
+  }
 
   const message = [
     'MK JOURNEYS booking request',
@@ -865,35 +867,12 @@ app.get('/api/tickets/:reference/preview', asyncRoute(async (req, res) => {
 app.get('/api/tickets/:reference/download', asyncRoute(async (req, res) => {
   const booking = await loadIssuedTicket(req, req.params.reference);
   const html = await createTicketHtml(booking);
-  const browser = await puppeteer.launch({ headless: true });
-  try {
-    const page = await browser.newPage();
-
-    await page.setContent(html, { waitUntil: 'load' });
-    await page.waitForFunction(
-      () => Array.from(document.images).every((image) => image.complete && image.naturalWidth > 0),
-      { timeout: 10_000 }
-    );
-    await page.emulateMediaType('print');
-
-    const pdf = await page.pdf({
-      preferCSSPageSize: true,
-      printBackground: true,
-      margin: {
-        top: 0,
-        right: 0,
-        bottom: 0,
-        left: 0
-      }
-    });
-    const filenameReference = booking.reference.replace(/[^A-Z0-9-]/gi, '');
-    res.setHeader('Cache-Control', 'no-store');
-    res.setHeader('Content-Type', 'application/pdf');
-    res.setHeader('Content-Disposition', `attachment; filename="mk-ticket-${filenameReference}.pdf"`);
-    res.send(Buffer.from(pdf));
-  } finally {
-    await browser.close();
-  }
+  const pdf = await generateTicketPdf(html);
+  const filenameReference = booking.reference.replace(/[^A-Z0-9-]/gi, '');
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Content-Type', 'application/pdf');
+  res.setHeader('Content-Disposition', `attachment; filename="mk-ticket-${filenameReference}.pdf"`);
+  res.send(Buffer.from(pdf));
 }));
 
 app.get('/api/admin/dashboard', adminOnly, asyncRoute(async (_req, res) => {
@@ -956,57 +935,63 @@ app.put('/api/admin/bookings/:id/status', adminOnly, asyncRoute(async (req, res)
     }).catch(() => {});
   }
 
-  // Status transition customer email notifications (non-blocking)
+  // Status transition customer email notifications (awaited for serverless reliability)
   const prevBookingStatus = fsResult.prevBooking?.status;
   const currentPaymentStatus = fsResult.prevBooking?.payment?.status;
   const isStatusTransition = prevBookingStatus !== status;
 
   if (isStatusTransition) {
     if (status === BookingStatusEnum.CONFIRMED && currentPaymentStatus === PaymentStatusEnum.VERIFIED && fsResult.ticketAvailable) {
-      sendCustomerBookingConfirmedEmail({
-        reference: req.params.id,
-        customerName: fsResult.prevBooking?.customerName || 'Customer',
-        customerEmail: fsResult.prevBooking?.customerEmail || '',
-        customerPhone: fsResult.prevBooking?.customerPhone || '',
-        seats: fsResult.prevBooking?.seats || [],
-        passengers: fsResult.prevBooking?.passengers || [],
-        payment: fsResult.prevBooking?.payment || {},
-        ticket: fsResult.issuedTicket || fsResult.prevBooking?.ticket || {}
-      }).catch((err) => {
+      try {
+        await sendCustomerBookingConfirmedEmail({
+          reference: req.params.id,
+          customerName: fsResult.prevBooking?.customerName || 'Customer',
+          customerEmail: fsResult.prevBooking?.customerEmail || '',
+          customerPhone: fsResult.prevBooking?.customerPhone || '',
+          seats: fsResult.prevBooking?.seats || [],
+          passengers: fsResult.prevBooking?.passengers || [],
+          payment: fsResult.prevBooking?.payment || {},
+          ticket: fsResult.issuedTicket || fsResult.prevBooking?.ticket || {}
+        });
+      } catch (err) {
         console.error('Unhandled failure during booking confirmation email dispatch.', {
           reference: req.params.id,
           code: err?.code || 'DISPATCH_ERROR'
         });
-      });
+      }
     } else if (status === BookingStatusEnum.CANCELLED) {
-      sendCustomerBookingCancelledEmail({
-        reference: req.params.id,
-        customerName: fsResult.prevBooking?.customerName || 'Customer',
-        customerEmail: fsResult.prevBooking?.customerEmail || '',
-        customerPhone: fsResult.prevBooking?.customerPhone || '',
-        seats: fsResult.prevBooking?.seats || [],
-        passengers: fsResult.prevBooking?.passengers || [],
-        payment: fsResult.prevBooking?.payment || {}
-      }).catch((err) => {
+      try {
+        await sendCustomerBookingCancelledEmail({
+          reference: req.params.id,
+          customerName: fsResult.prevBooking?.customerName || 'Customer',
+          customerEmail: fsResult.prevBooking?.customerEmail || '',
+          customerPhone: fsResult.prevBooking?.customerPhone || '',
+          seats: fsResult.prevBooking?.seats || [],
+          passengers: fsResult.prevBooking?.passengers || [],
+          payment: fsResult.prevBooking?.payment || {}
+        });
+      } catch (err) {
         console.error('Unhandled failure during booking cancellation email dispatch.', {
           reference: req.params.id,
           code: err?.code || 'DISPATCH_ERROR'
         });
-      });
+      }
     } else if (status === BookingStatusEnum.REJECTED) {
-      sendCustomerBookingRejectedEmail({
-        reference: req.params.id,
-        customerName: fsResult.prevBooking?.customerName || 'Customer',
-        customerEmail: fsResult.prevBooking?.customerEmail || '',
-        customerPhone: fsResult.prevBooking?.customerPhone || '',
-        seats: fsResult.prevBooking?.seats || [],
-        passengers: fsResult.prevBooking?.passengers || []
-      }).catch((err) => {
+      try {
+        await sendCustomerBookingRejectedEmail({
+          reference: req.params.id,
+          customerName: fsResult.prevBooking?.customerName || 'Customer',
+          customerEmail: fsResult.prevBooking?.customerEmail || '',
+          customerPhone: fsResult.prevBooking?.customerPhone || '',
+          seats: fsResult.prevBooking?.seats || [],
+          passengers: fsResult.prevBooking?.passengers || []
+        });
+      } catch (err) {
         console.error('Unhandled failure during booking rejection email dispatch.', {
           reference: req.params.id,
           code: err?.code || 'DISPATCH_ERROR'
         });
-      });
+      }
     }
   }
 
@@ -1089,7 +1074,7 @@ app.put('/api/admin/payments/:reference/status', adminOnly, asyncRoute(async (re
     }).catch(() => {});
   }
 
-  // Payment status transition customer email notifications (non-blocking)
+  // Payment status transition customer email notifications (awaited for serverless reliability)
   const prevBooking = fsResult.payment?.prevBooking || {};
   const currentBookingStatus = prevBooking.status;
   const prevPaymentStatus = prevBooking.payment?.status;
@@ -1097,21 +1082,23 @@ app.put('/api/admin/payments/:reference/status', adminOnly, asyncRoute(async (re
 
   if (isPaymentTransition) {
     if (status === PaymentStatusEnum.VERIFIED && currentBookingStatus === BookingStatusEnum.CONFIRMED && (fsResult.issuedTicket || prevBooking.ticket?.id)) {
-      sendCustomerBookingConfirmedEmail({
-        reference: req.params.reference,
-        customerName: prevBooking.customerName || 'Customer',
-        customerEmail: prevBooking.customerEmail || '',
-        customerPhone: prevBooking.customerPhone || '',
-        seats: prevBooking.seats || [],
-        passengers: prevBooking.passengers || [],
-        payment: { ...(prevBooking.payment || {}), status: PaymentStatusEnum.VERIFIED },
-        ticket: fsResult.issuedTicket || prevBooking.ticket || {}
-      }).catch((err) => {
+      try {
+        await sendCustomerBookingConfirmedEmail({
+          reference: req.params.reference,
+          customerName: prevBooking.customerName || 'Customer',
+          customerEmail: prevBooking.customerEmail || '',
+          customerPhone: prevBooking.customerPhone || '',
+          seats: prevBooking.seats || [],
+          passengers: prevBooking.passengers || [],
+          payment: { ...(prevBooking.payment || {}), status: PaymentStatusEnum.VERIFIED },
+          ticket: fsResult.issuedTicket || prevBooking.ticket || {}
+        });
+      } catch (err) {
         console.error('Unhandled failure during booking confirmation email dispatch.', {
           reference: req.params.reference,
           code: err?.code || 'DISPATCH_ERROR'
         });
-      });
+      }
     }
   }
 
