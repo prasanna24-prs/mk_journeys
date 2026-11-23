@@ -1,14 +1,17 @@
 import { randomUUID } from 'node:crypto';
+import puppeteerCore from 'puppeteer-core';
 import request from 'supertest';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { app } from '../src/app.js';
 import { auth, firestore, isEmulatorActive } from '../src/firebase.js';
 import {
   generateTicketPdf,
+  getChromium,
   getChromiumPackUrl,
   isServerlessEnvironment,
   launchPdfBrowser,
-  OFFICIAL_CHROMIUM_PACK_URL
+  OFFICIAL_CHROMIUM_PACK_URL,
+  resetChromiumCacheForTesting
 } from '../src/pdf.js';
 
 describe('PDF Browser Adapter & Ticket Download Integration', () => {
@@ -76,6 +79,39 @@ describe('PDF Browser Adapter & Ticket Download Integration', () => {
       const browser = await launchPdfBrowser({ customLauncher });
       expect(customLauncher).toHaveBeenCalledOnce();
       expect(browser).toBe(mockBrowser);
+    });
+
+    it('lazily loads and caches the Chromium module using dynamic import', async () => {
+      resetChromiumCacheForTesting();
+      const chromium = await getChromium();
+      expect(chromium).toBeDefined();
+      expect(typeof chromium.executablePath).toBe('function');
+      expect(Array.isArray(chromium.args)).toBe(true);
+
+      const cached = await getChromium();
+      expect(cached).toBe(chromium);
+    });
+
+    it('uses lazy Chromium and puppeteer-core when running in serverless mode', async () => {
+      const chromium = await getChromium();
+      const execSpy = vi.spyOn(chromium, 'executablePath').mockResolvedValue('/mock/path/chromium');
+      const mockBrowser = { close: vi.fn(), newPage: vi.fn() };
+      const launchSpy = vi.spyOn(puppeteerCore, 'launch').mockResolvedValue(mockBrowser);
+
+      try {
+        const browser = await launchPdfBrowser({ forceServerless: true });
+        expect(execSpy).toHaveBeenCalledWith(OFFICIAL_CHROMIUM_PACK_URL);
+        expect(launchSpy).toHaveBeenCalledWith(
+          expect.objectContaining({
+            executablePath: '/mock/path/chromium',
+            args: chromium.args
+          })
+        );
+        expect(browser).toBe(mockBrowser);
+      } finally {
+        execSpy.mockRestore();
+        launchSpy.mockRestore();
+      }
     });
   });
 

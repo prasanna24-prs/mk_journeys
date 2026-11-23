@@ -1,9 +1,31 @@
-import chromium from '@sparticuz/chromium-min';
 import puppeteer from 'puppeteer';
 import puppeteerCore from 'puppeteer-core';
 
 export const OFFICIAL_CHROMIUM_PACK_URL =
   'https://github.com/Sparticuz/chromium/releases/download/v153.0.0/chromium-v153.0.0-pack.x64.tar';
+
+let cachedChromium = null;
+
+/**
+ * Lazily loads @sparticuz/chromium-min using dynamic import.
+ * This prevents ERR_REQUIRE_ESM during cold start of Netlify CommonJS functions.
+ *
+ * @returns {Promise<any>}
+ */
+export async function getChromium() {
+  if (!cachedChromium) {
+    const mod = await import('@sparticuz/chromium-min');
+    cachedChromium = mod.default || mod;
+  }
+  return cachedChromium;
+}
+
+/**
+ * Resets the cached Chromium module instance (for test isolation).
+ */
+export function resetChromiumCacheForTesting() {
+  cachedChromium = null;
+}
 
 /**
  * Determines whether the current execution runtime is a serverless environment (Netlify / AWS Lambda).
@@ -60,6 +82,7 @@ export async function launchPdfBrowser(options = {}) {
   const useServerless = options.forceServerless ?? isServerlessEnvironment();
 
   if (useServerless) {
+    const chromium = await getChromium();
     // Disable WebGL / software graphics pipeline to minimize memory usage for PDF rendering
     chromium.setGraphicsMode = false;
     const packUrl = options.packUrl || getChromiumPackUrl();
