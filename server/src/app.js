@@ -341,10 +341,10 @@ app.get('/api/seats', asyncRoute(async (_req, res) => {
 
 app.post('/api/seats/lock', bookingLimiter, verifyCustomerToken, asyncRoute(async (req, res) => {
   const { seatNumber } = z.object({ seatNumber: z.number().int().min(1).max(21) }).parse(req.body);
-  const settings = await getAdminSettings();
-  if (settings.maintenanceMode || !settings.bookingsEnabled) throw new HttpError(503, 'Booking is currently unavailable.');
-  const trip = await getActiveTrip();
-  if (!trip.bookingOpen) throw new HttpError(503, 'Booking is currently unavailable.');
+  const [settings, trip] = await Promise.all([getAdminSettings(), getActiveTrip()]);
+  if (settings.maintenanceMode || !settings.bookingsEnabled || !trip.bookingOpen) {
+    throw new HttpError(503, 'Booking is currently unavailable.');
+  }
 
   let result;
   try {

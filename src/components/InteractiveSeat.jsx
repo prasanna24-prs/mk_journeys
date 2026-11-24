@@ -1,7 +1,7 @@
 import React, { useId, useState, useEffect } from 'react';
 import { Lock, Check, X, Ban } from 'lucide-react';
 
-export const InteractiveSeat = ({
+export const InteractiveSeat = React.memo(({
   seat,
   isSelected,
   onSelect,
@@ -274,4 +274,6 @@ export const InteractiveSeat = ({
       )}
     </div>
   );
-};
+});
+
+InteractiveSeat.displayName = 'InteractiveSeat';

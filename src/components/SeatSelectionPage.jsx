@@ -19,6 +19,8 @@ export const SeatSelectionPage = ({ user, onNavigate, onNotice }) => {
   const [contactPhone, setContactPhone] = useState('');
   const [maxPassengersPerBooking, setMaxPassengersPerBooking] = useState(21);
   const restoredSeat = useRef(false);
+  const seatSyncRef = useRef(new Map());
+  const inFlightLocksRef = useRef(new Map());
   const displaySeats = useMemo(() => SEAT_LAYOUT.map((layout) => {
     const liveSeat = seats.find((seat) => seat.number === layout.number);
     return liveSeat ? { ...layout, ...liveSeat } : layout;
@@ -99,7 +101,71 @@ export const SeatSelectionPage = ({ user, onNavigate, onNotice }) => {
     }).catch((reason) => onNotice({ kind: 'error', text: reason instanceof Error ? reason.message : 'That seat could not be held.' }));
   }, [displaySeats, loading, loadSeats, onNotice, user]);
 
-  const selectSeat = async (seat) => {
+  const syncSeat = useCallback((seatNumber, desired) => {
+    let state = seatSyncRef.current.get(seatNumber);
+    if (!state) {
+      state = { desired, serverLocked: !desired, isRunning: false };
+      seatSyncRef.current.set(seatNumber, state);
+    }
+    state.desired = desired;
+
+    if (state.isRunning) {
+      return;
+    }
+
+    state.isRunning = true;
+    const workerPromise = (async () => {
+      try {
+        while (true) {
+          const target = state.desired;
+          const current = Boolean(state.serverLocked);
+
+          if (target && !current) {
+            try {
+              const result = await seatService.lockSeat(seatNumber);
+              state.serverLocked = true;
+              if (result?.expiresAt) {
+                const expiryMs = new Date(result.expiresAt).getTime();
+                setSeats((prev) => prev.map((s) => s.number === seatNumber ? { ...s, lockedUntil: expiryMs } : s));
+              }
+            } catch (err) {
+              state.serverLocked = false;
+              if (state.desired) {
+                state.desired = false;
+                setSelected((prev) => {
+                  const reverted = prev.filter((num) => num !== seatNumber);
+                  sessionStorage.setItem('mk:selectedSeats', reverted.join(','));
+                  return reverted;
+                });
+                onNotice({ kind: 'error', text: err instanceof Error ? err.message : 'That seat is no longer available.' });
+                void loadSeats();
+              }
+              break;
+            }
+          } else if (!target && current) {
+            try {
+              await seatService.releaseSeatLock(seatNumber);
+              state.serverLocked = false;
+            } catch (err) {
+              state.serverLocked = false;
+              if (!state.desired) {
+                onNotice({ kind: 'error', text: err instanceof Error ? err.message : 'Seat could not be released.' });
+              }
+            }
+          } else {
+            break;
+          }
+        }
+      } finally {
+        state.isRunning = false;
+        inFlightLocksRef.current.delete(seatNumber);
+      }
+    })();
+
+    inFlightLocksRef.current.set(seatNumber, workerPromise);
+  }, [loadSeats, onNotice]);
+
+  const selectSeat = useCallback(async (seat) => {
     if (!bookingOpen) {
       onNotice({ kind: 'info', text: 'Booking is currently unavailable. Please check back later.' });
       return;
@@ -113,47 +179,43 @@ export const SeatSelectionPage = ({ user, onNavigate, onNotice }) => {
       onNavigate('/verify-email');
       return;
     }
+
+    // Deselection flow
     if (selected.includes(seat.number)) {
-      try {
-        await seatService.releaseSeatLock(seat.number);
-        const remaining = selected.filter((number) => number !== seat.number);
-        setSelected(remaining);
+      setSelected((prev) => {
+        const remaining = prev.filter((number) => number !== seat.number);
         sessionStorage.setItem('mk:selectedSeats', remaining.join(','));
-        await loadSeats();
-      } catch (reason) {
-        onNotice({ kind: 'error', text: reason instanceof Error ? reason.message : 'Seat could not be released.' });
-      }
+        return remaining;
+      });
+      syncSeat(seat.number, false);
       return;
     }
+
+    // Selection flow
     if (selected.length >= maxPassengersPerBooking) {
       onNotice({ kind: 'info', text: `A booking can include at most ${maxPassengersPerBooking} passenger${maxPassengersPerBooking === 1 ? '' : 's'}.` });
       return;
     }
-    try {
-      await seatService.lockSeat(seat.number);
-      const updated = [...selected, seat.number].sort((a, b) => a - b);
-      setSelected(updated);
+
+    setSelected((prev) => {
+      if (prev.includes(seat.number)) return prev;
+      const updated = [...prev, seat.number].sort((a, b) => a - b);
       sessionStorage.setItem('mk:selectedSeats', updated.join(','));
-      await loadSeats();
-    } catch (reason) {
-      onNotice({ kind: 'error', text: reason instanceof Error ? reason.message : 'That seat is no longer available.' });
-      await loadSeats();
-    }
-  };
+      return updated;
+    });
+    syncSeat(seat.number, true);
+  }, [bookingOpen, maxPassengersPerBooking, onNavigate, onNotice, selected, syncSeat, user]);
 
-  const removeSeat = async (number) => {
-    try {
-      await seatService.releaseSeatLock(number);
-      const remaining = selected.filter((seat) => seat !== number);
-      setSelected(remaining);
+  const removeSeat = useCallback((number) => {
+    setSelected((prev) => {
+      const remaining = prev.filter((seat) => seat !== number);
       sessionStorage.setItem('mk:selectedSeats', remaining.join(','));
-      await loadSeats();
-    } catch (reason) {
-      onNotice({ kind: 'error', text: reason instanceof Error ? reason.message : 'Seat could not be released.' });
-    }
-  };
+      return remaining;
+    });
+    syncSeat(number, false);
+  }, [syncSeat]);
 
-  const disabledSeat = (seat, reason) => {
+  const disabledSeat = useCallback((seat, reason) => {
     const text = reason === 'booked'
       ? `Seat ${seat.number} has already been booked.`
       : reason === 'locked'
@@ -162,9 +224,9 @@ export const SeatSelectionPage = ({ user, onNavigate, onNotice }) => {
           ? `Seat ${seat.number} has been disabled by the administrator.`
           : 'Seat availability is currently unavailable. Please try again shortly.';
     onNotice({ kind: 'info', text });
-  };
+  }, [onNotice]);
 
-  const continueToDetails = () => {
+  const continueToDetails = async () => {
     if (!bookingOpen) {
       onNotice({ kind: 'info', text: 'Booking is currently unavailable. Please check back later.' });
       return;
@@ -178,8 +240,13 @@ export const SeatSelectionPage = ({ user, onNavigate, onNotice }) => {
       onNavigate('/verify-email');
       return;
     }
-    if (!selected.length) return;
-    sessionStorage.setItem('mk:selectedSeats', [...selected].sort((a, b) => a - b).join(','));
+    // If any seat lock operations are still in flight, wait for them to finish
+    if (inFlightLocksRef.current.size > 0) {
+      await Promise.all(Array.from(inFlightLocksRef.current.values()));
+    }
+    const confirmed = (sessionStorage.getItem('mk:selectedSeats') || '').split(',').filter(Boolean).map(Number);
+    if (!confirmed.length) return;
+    sessionStorage.setItem('mk:selectedSeats', confirmed.sort((a, b) => a - b).join(','));
     onNavigate('/passenger-details');
   };
 

@@ -59,7 +59,7 @@ class SeatService {
   }
 
   async lockSeat(seatNumber) {
-    await request('/api/seats/lock', {
+    return await request('/api/seats/lock', {
       method: 'POST',
       body: JSON.stringify({ seatNumber })
     });

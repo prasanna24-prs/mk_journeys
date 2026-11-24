@@ -3,6 +3,7 @@ import { Readable, Writable } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
 import { app } from '../src/app.js';
 import { auth, firestore } from '../src/firebase.js';
+import * as firestoreService from '../src/firestoreService.js';
 import { createVerifyAdminTokenMiddleware, verifyAdminToken } from '../src/authMiddleware.js';
 import {
   createAdministratorAccount,
@@ -799,6 +800,12 @@ describe('Stage 13C.2: Administrator Authentication Security Hardening', () => {
 
     it('verifies customer endpoints remain operational for customer tokens and access only customer profile', async () => {
       const originalVerify = auth.verifyIdToken;
+      const profileSpy = vi.spyOn(firestoreService, 'getOrCreateCustomerProfile').mockResolvedValue({
+        id: 'customer-profile-uid',
+        name: 'Customer Profile User',
+        email: 'customer.profile@mktest.com',
+        phone: '+919876543210'
+      });
       auth.verifyIdToken = async () => ({
         uid: 'customer-profile-uid',
         email: 'customer.profile@mktest.com',
@@ -812,8 +819,9 @@ describe('Stage 13C.2: Administrator Authentication Security Hardening', () => {
           .set('Authorization', 'Bearer customer-token');
 
         expect(response.status).toBe(200);
-        expect(response.body.profile).toHaveProperty('id');
+        expect(response.body.profile).toHaveProperty('id', 'customer-profile-uid');
       } finally {
+        profileSpy.mockRestore();
         auth.verifyIdToken = originalVerify;
       }
     });
