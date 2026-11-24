@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
+import zlib from 'node:zlib';
 import puppeteerCore from 'puppeteer-core';
 import request from 'supertest';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { handler as netlifyApiHandler } from '../../netlify/functions/api.js';
 import { app } from '../src/app.js';
 import { auth, firestore, isEmulatorActive } from '../src/firebase.js';
 import {
@@ -290,6 +292,71 @@ describe('PDF Browser Adapter & Ticket Download Integration', () => {
       const bodyBuffer = Buffer.from(response.body);
       expect(bodyBuffer.subarray(0, 5).toString()).toBe('%PDF-');
       expect(bodyBuffer.byteLength).toBeGreaterThan(5_000);
+    });
+
+    it('generates and streams uncorrupted Base64 binary PDF through Netlify serverless handler', async () => {
+      const event = {
+        httpMethod: 'GET',
+        path: `/api/tickets/${encodeURIComponent(testReference)}/download`,
+        headers: {
+          authorization: `Bearer ${sessionToken}`,
+          accept: 'application/pdf'
+        }
+      };
+
+      const response = await netlifyApiHandler(event, {});
+      expect(response.statusCode).toBe(200);
+      expect(response.headers['content-type']).toBe('application/pdf');
+      expect(response.headers['content-disposition']).toBe(
+        `attachment; filename="mk-ticket-${testReference}.pdf"`
+      );
+      expect(response.isBase64Encoded).toBe(true);
+
+      const decodedPdf = Buffer.from(response.body, 'base64');
+      expect(decodedPdf.subarray(0, 5).toString()).toBe('%PDF-');
+      expect(decodedPdf.toString('latin1')).toContain('%%EOF');
+      expect(decodedPdf.byteLength).toBeGreaterThan(5_000);
+
+      // Verify structural validity: every FlateDecode stream decompresses cleanly without corruption
+      const pdfString = decodedPdf.toString('binary');
+      const streamObjectRegex = /<<([\s\S]*?)>>\s*stream\r?\n([\s\S]*?)\r?\nendstream/g;
+      let match;
+      let totalFlateStreams = 0;
+      let decompressedFlateStreams = 0;
+
+      while ((match = streamObjectRegex.exec(pdfString)) !== null) {
+        const dict = match[1];
+        if (dict.includes('/FlateDecode')) {
+          totalFlateStreams++;
+          try {
+            zlib.inflateSync(Buffer.from(match[2], 'binary'));
+            decompressedFlateStreams++;
+          } catch {}
+        }
+      }
+
+      expect(totalFlateStreams).toBeGreaterThan(0);
+      expect(decompressedFlateStreams).toBe(totalFlateStreams);
+    });
+
+    it('preserves standard JSON format without Base64 encoding for ordinary API requests', async () => {
+      const event = {
+        httpMethod: 'GET',
+        path: '/api/profile',
+        headers: {
+          authorization: `Bearer ${sessionToken}`,
+          accept: 'application/json'
+        }
+      };
+
+      const response = await netlifyApiHandler(event, {});
+      expect(response.statusCode).toBe(200);
+      expect(response.headers['content-type']).toContain('application/json');
+      expect(response.isBase64Encoded).toBe(false);
+
+      const json = JSON.parse(response.body);
+      expect(json.profile).toBeDefined();
+      expect(json.profile.email).toBe('pdf-customer@example.test');
     });
 
     it('returns 409 when booking is not CONFIRMED or payment is not VERIFIED', async () => {

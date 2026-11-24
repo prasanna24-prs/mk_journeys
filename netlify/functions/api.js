@@ -1,7 +1,9 @@
 import serverless from 'serverless-http';
 import { app } from '../../server/src/app.js';
 
-const serverlessHandler = serverless(app);
+const serverlessHandler = serverless(app, {
+  binary: ['application/pdf']
+});
 
 export const handler = async (event, context) => {
   // Normalize path if Netlify function rewrite prefix is present
