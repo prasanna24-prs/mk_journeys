@@ -23,7 +23,9 @@ export const adminSettingsSchema = z.object({
   bookingsEnabled: z.boolean(),
   announcementMessage: z.string().trim().max(200),
   maxPassengersPerBooking: z.number().int().min(1).max(21),
+  maxConcurrentLocksPerUser: z.number().int().min(1).max(21).default(6),
   seatLockMinutes: z.number().int().min(1).max(30),
+  pendingBookingExpiryMinutes: z.number().int().min(15).max(1440).default(120),
   allowCancellationRequests: z.boolean(),
   cancellationPolicy: z.string().trim().max(500),
   ticketFooter: z.string().trim().max(180)
@@ -47,7 +49,9 @@ export const defaultAdminSettings = {
   bookingsEnabled: true,
   announcementMessage: '',
   maxPassengersPerBooking: 21,
+  maxConcurrentLocksPerUser: 6,
   seatLockMinutes: 5,
+  pendingBookingExpiryMinutes: 120,
   allowCancellationRequests: true,
   cancellationPolicy: 'Cancellation requests are reviewed by the MK JOURNEYS team.',
   ticketFooter: 'Scan the QR code to verify your ticket'

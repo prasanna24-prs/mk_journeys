@@ -102,6 +102,119 @@ function normalizeDate(val) {
   return null;
 }
 
+/**
+ * Determines whether a booking is an unpaid PENDING booking whose hold window has elapsed.
+ * Never returns true for historical bookings lacking pendingExpiresAt, payment-reported/verified
+ * bookings, under-review bookings, or confirmed/cancelled bookings.
+ */
+export function isBookingEligibleForPendingExpiry(bookingData, nowMillis = Date.now()) {
+  if (!bookingData || bookingData.status !== BookingStatusEnum.PENDING) return false;
+  const paymentStatus = bookingData.payment?.status || PaymentStatusEnum.PENDING;
+  if (paymentStatus !== PaymentStatusEnum.PENDING) return false;
+  if (bookingData.ticket?.id && !bookingData.ticket?.revokedAt) return false;
+  const pendingExpDate = normalizeDate(bookingData.pendingExpiresAt);
+  if (!pendingExpDate || Number.isNaN(pendingExpDate.getTime())) return false;
+  return pendingExpDate.getTime() <= nowMillis;
+}
+
+/**
+ * Reads all seatReservations and tripPassengerReservations tied to an expired booking
+ * before any writes occur inside a Firestore transaction.
+ */
+async function collectExpiredBookingCleanupInTransaction(db, transaction, bookingSnap, alreadyReadDocs = new Map()) {
+  const b = bookingSnap.data() || {};
+  const bookingReference = b.reference || bookingSnap.id;
+  const tripId = b.tripId || CANONICAL_TRIP_ID;
+
+  const readDoc = async (ref) => {
+    if (alreadyReadDocs.has(ref.path)) return alreadyReadDocs.get(ref.path);
+    const snap = await transaction.get(ref);
+    alreadyReadDocs.set(ref.path, snap);
+    return snap;
+  };
+
+  const seatReservationRefs = [];
+  const seatNums = Array.isArray(b.seats) ? b.seats : [];
+  for (const seatNum of seatNums) {
+    const resRef = db.collection('seatReservations').doc(`${tripId}_${seatNum}`);
+    const resSnap = await readDoc(resRef);
+    if (resSnap.exists && resSnap.data()?.bookingReference === bookingReference) {
+      seatReservationRefs.push(resRef);
+    }
+  }
+
+  const passengerReservationRefs = [];
+  const passengersList = Array.isArray(b.passengers) ? b.passengers : [];
+  for (const p of passengersList) {
+    const pHash = getPassengerDeterministicId(p);
+    if (pHash) {
+      const passResRef = db.collection('tripPassengerReservations').doc(`${tripId}_${pHash}`);
+      const passResSnap = await readDoc(passResRef);
+      if (
+        passResSnap.exists &&
+        passResSnap.data()?.status === 'ACTIVE' &&
+        passResSnap.data()?.bookingReference === bookingReference
+      ) {
+        passengerReservationRefs.push(passResRef);
+      }
+    }
+  }
+
+  return {
+    bookingRef: bookingSnap.ref,
+    bookingReference,
+    seatReservationRefs,
+    passengerReservationRefs
+  };
+}
+
+function applyExpiredBookingCleanupInTransaction(transaction, cleanupPlan, nowMillis, skipDocPaths = new Set()) {
+  transaction.update(cleanupPlan.bookingRef, {
+    status: BookingStatusEnum.CANCELLED,
+    expiryReason: 'UNPAID_PENDING_TIMEOUT',
+    expiredAt: Timestamp.fromMillis(nowMillis),
+    updatedAt: FieldValue.serverTimestamp()
+  });
+
+  for (const seatResRef of cleanupPlan.seatReservationRefs) {
+    if (!skipDocPaths.has(seatResRef.path)) {
+      transaction.delete(seatResRef);
+    }
+  }
+
+  for (const passResRef of cleanupPlan.passengerReservationRefs) {
+    if (!skipDocPaths.has(passResRef.path)) {
+      transaction.set(passResRef, {
+        status: 'RELEASED',
+        releasedAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp()
+      }, { merge: true });
+    }
+  }
+}
+
+export async function reconcileExpiredPendingBookingFirestore(reference, nowMillis = Date.now(), options = {}) {
+  const { dbOverride } = options || {};
+  if (!dbOverride) guardTestWrites('Pending booking expiry reconciliation');
+  const db = dbOverride || getDb();
+  const bookingRef = db.collection('bookings').doc(reference);
+
+  let expired = false;
+  await db.runTransaction(async (transaction) => {
+    const bookingSnap = await transaction.get(bookingRef);
+    if (!bookingSnap.exists) return;
+
+    const b = bookingSnap.data();
+    if (!isBookingEligibleForPendingExpiry(b, nowMillis)) return;
+
+    const cleanupPlan = await collectExpiredBookingCleanupInTransaction(db, transaction, bookingSnap);
+    applyExpiredBookingCleanupInTransaction(transaction, cleanupPlan, nowMillis);
+    expired = true;
+  });
+
+  return { expired, reference };
+}
+
 // -------------------------------------------------------------
 // Customer Profile Operations
 // -------------------------------------------------------------
@@ -179,10 +292,22 @@ export async function updateCustomerProfile(uid, { name, phone }) {
 // Seat Locking & Concurrency Protection
 // -------------------------------------------------------------
 
-export async function lockSeatFirestore({ tripId, seatNumber, userId, ttlMinutes = 10, maxPassengers = 21 }) {
-  guardTestWrites('Seat lock');
-  const db = getDb();
-  const now = Date.now();
+export async function lockSeatFirestore({
+  tripId,
+  seatNumber,
+  userId,
+  ttlMinutes = 10,
+  maxConcurrentLocks,
+  maxPassengers = 6,
+  dbOverride = null,
+  nowMillis = Date.now()
+}) {
+  if (!dbOverride) guardTestWrites('Seat lock');
+  const db = dbOverride || getDb();
+  const lockLimit = Number.isInteger(maxConcurrentLocks)
+    ? maxConcurrentLocks
+    : (Number.isInteger(maxPassengers) ? maxPassengers : 6);
+  const now = nowMillis;
   const expiresAtMillis = now + ttlMinutes * 60 * 1000;
   const expiresAtTimestamp = Timestamp.fromMillis(expiresAtMillis);
 
@@ -193,10 +318,23 @@ export async function lockSeatFirestore({ tripId, seatNumber, userId, ttlMinutes
   const seatRef = db.collection('trips').doc(tripId).collection('seats').doc(String(seatNumber));
 
   await db.runTransaction(async (transaction) => {
-    // 1. Check if seat is already booked/reserved
+    // 1. Check if seat is already booked/reserved; atomically expire overdue unpaid PENDING booking if eligible
+    let expiredCleanup = null;
     const reservationSnap = await transaction.get(reservationRef);
     if (reservationSnap.exists) {
-      throw new FirestoreError(409, 'This seat has already been requested or booked.');
+      const resData = reservationSnap.data() || {};
+      const bookingRef = resData.bookingReference ? db.collection('bookings').doc(resData.bookingReference) : null;
+      const bookingSnap = bookingRef ? await transaction.get(bookingRef) : null;
+      if (bookingSnap?.exists && isBookingEligibleForPendingExpiry(bookingSnap.data(), now)) {
+        expiredCleanup = await collectExpiredBookingCleanupInTransaction(
+          db,
+          transaction,
+          bookingSnap,
+          new Map([[reservationRef.path, reservationSnap]])
+        );
+      } else {
+        throw new FirestoreError(409, 'This seat has already been requested or booked.');
+      }
     }
 
     // 2. Check seat availability if configured in Firestore trip
@@ -229,11 +367,18 @@ export async function lockSeatFirestore({ tripId, seatNumber, userId, ttlMinutes
     }
 
     const thisSeatAlreadyHeld = Boolean(activeLocks[String(seatNumber)]);
-    if (!thisSeatAlreadyHeld && activeHeldCount >= maxPassengers) {
-      throw new FirestoreError(409, `A booking can include at most ${maxPassengers} passenger${maxPassengers === 1 ? '' : 's'}.`);
+    if (!thisSeatAlreadyHeld && activeHeldCount >= lockLimit) {
+      throw new FirestoreError(409, `You can hold at most ${lockLimit} seat${lockLimit === 1 ? '' : 's'} at a time.`);
+    }
+    if (thisSeatAlreadyHeld && activeHeldCount > lockLimit) {
+      throw new FirestoreError(409, `You can hold at most ${lockLimit} seat${lockLimit === 1 ? '' : 's'} at a time.`);
     }
 
     // 5. Atomic writes (after all reads)
+    if (expiredCleanup) {
+      applyExpiredBookingCleanupInTransaction(transaction, expiredCleanup, now);
+    }
+
     activeLocks[String(seatNumber)] = expiresAtMillis;
     transaction.set(userTripLockRef, {
       tripId,
@@ -254,9 +399,9 @@ export async function lockSeatFirestore({ tripId, seatNumber, userId, ttlMinutes
   return { locked: true, expiresAt: new Date(expiresAtMillis) };
 }
 
-export async function releaseSeatLockFirestore({ tripId, seatNumber, userId }) {
-  guardTestWrites('Seat lock release');
-  const db = getDb();
+export async function releaseSeatLockFirestore({ tripId, seatNumber, userId, dbOverride = null }) {
+  if (!dbOverride) guardTestWrites('Seat lock release');
+  const db = dbOverride || getDb();
   const lockDocId = `${tripId}_${seatNumber}`;
   const lockRef = db.collection('seatLocks').doc(lockDocId);
   const userTripLockRef = db.collection('userTripLocks').doc(`${tripId}_${userId}`);
@@ -311,21 +456,51 @@ export async function getActiveSeatLocksFirestore(tripId) {
   return locksMap;
 }
 
-export async function getActiveSeatReservationsFirestore(tripId) {
-  const db = getDb();
+export async function getActiveSeatReservationsFirestore(tripId, options = {}) {
+  const { dbOverride = null, nowMillis = Date.now() } = options || {};
+  const db = dbOverride || getDb();
   const snap = await db.collection('seatReservations')
     .where('tripId', '==', tripId)
     .get();
 
-  const reservationsMap = new Map();
+  const candidateDocs = [];
+  const overdueRefs = new Set();
+
   snap.forEach((doc) => {
     const data = doc.data();
+    candidateDocs.push(data);
+    const pendingExp = normalizeDate(data.pendingExpiresAt);
+    if (pendingExp && pendingExp.getTime() <= nowMillis && data.bookingReference) {
+      overdueRefs.add(data.bookingReference);
+    }
+  });
+
+  const expiredBookingRefs = new Set();
+  const canMutateInEnv = dbOverride || !(process.env.NODE_ENV === 'test' && !process.env.FIRESTORE_EMULATOR_HOST);
+  if (overdueRefs.size > 0 && canMutateInEnv) {
+    const results = await Promise.all(
+      Array.from(overdueRefs).map((ref) =>
+        reconcileExpiredPendingBookingFirestore(ref, nowMillis, { dbOverride }).catch(() => ({ expired: false, reference: ref }))
+      )
+    );
+    for (const res of results) {
+      if (res?.expired && res.reference) {
+        expiredBookingRefs.add(res.reference);
+      }
+    }
+  }
+
+  const reservationsMap = new Map();
+  for (const data of candidateDocs) {
+    if (data.bookingReference && expiredBookingRefs.has(data.bookingReference)) {
+      continue;
+    }
     reservationsMap.set(data.seatNumber, {
       seatNumber: data.seatNumber,
       bookingReference: data.bookingReference,
       userId: data.userId
     });
-  });
+  }
   return reservationsMap;
 }
 
@@ -343,12 +518,16 @@ export async function createBookingFirestore({
   passengers,
   idempotencyKey,
   whatsappConsent,
-  maxPassengers = 21
+  maxPassengers = 21,
+  pendingBookingExpiryMinutes = 120,
+  dbOverride = null,
+  nowMillis: nowOverride = null
 }) {
-  guardTestWrites('Booking creation');
-  const db = getDb();
-  const nowMillis = Date.now();
-  const currentTimestamp = Timestamp.now();
+  if (!dbOverride) guardTestWrites('Booking creation');
+  const db = dbOverride || getDb();
+  const nowMillis = typeof nowOverride === 'number' ? nowOverride : Date.now();
+  const currentTimestamp = Timestamp.fromMillis(nowMillis);
+  const pendingExpiresAtTimestamp = Timestamp.fromMillis(nowMillis + pendingBookingExpiryMinutes * 60 * 1000);
 
   // Check idempotency pre-check
   const existingQuery = await db.collection('bookings')
@@ -394,6 +573,25 @@ export async function createBookingFirestore({
   const userTripLockRef = db.collection('userTripLocks').doc(`${tripId}_${customerUid}`);
 
   await db.runTransaction(async (transaction) => {
+    const alreadyReadDocs = new Map();
+    const expiredCleanupsByRef = new Map();
+
+    const queueExpiredBookingCleanup = async (bookingRefToCheck) => {
+      if (!bookingRefToCheck) return false;
+      if (expiredCleanupsByRef.has(bookingRefToCheck.id)) return true;
+      let bSnap = alreadyReadDocs.get(bookingRefToCheck.path);
+      if (!bSnap) {
+        bSnap = await transaction.get(bookingRefToCheck);
+        alreadyReadDocs.set(bookingRefToCheck.path, bSnap);
+      }
+      if (bSnap.exists && isBookingEligibleForPendingExpiry(bSnap.data(), nowMillis)) {
+        const plan = await collectExpiredBookingCleanupInTransaction(db, transaction, bSnap, alreadyReadDocs);
+        expiredCleanupsByRef.set(bSnap.id, plan);
+        return true;
+      }
+      return false;
+    };
+
     // 1. Check each seat reservation, lock and availability
     for (const seatNum of seats) {
       const lockDocId = `${tripId}_${seatNum}`;
@@ -406,9 +604,15 @@ export async function createBookingFirestore({
         transaction.get(lockRef),
         transaction.get(seatRef)
       ]);
+      alreadyReadDocs.set(reservationRef.path, reservationSnap);
 
       if (reservationSnap.exists) {
-        throw new FirestoreError(409, `Seat ${seatNum} is no longer available.`);
+        const resData = reservationSnap.data() || {};
+        const expRef = resData.bookingReference ? db.collection('bookings').doc(resData.bookingReference) : null;
+        const expired = await queueExpiredBookingCleanup(expRef);
+        if (!expired) {
+          throw new FirestoreError(409, `Seat ${seatNum} is no longer available.`);
+        }
       }
 
       if (seatSnap.exists && seatSnap.data().enabled === false) {
@@ -431,9 +635,16 @@ export async function createBookingFirestore({
       const p = passengers[i];
       const pHash = passengerHashList[i];
       const passResRef = db.collection('tripPassengerReservations').doc(`${tripId}_${pHash}`);
-      const passResSnap = await transaction.get(passResRef);
+      const passResSnap = alreadyReadDocs.get(passResRef.path) || await transaction.get(passResRef);
+      alreadyReadDocs.set(passResRef.path, passResSnap);
       if (passResSnap.exists && passResSnap.data().status === 'ACTIVE') {
-        throw new FirestoreError(409, `Passenger ${p.fullName || p.name || p.email} already has an active booking for this trip.`);
+        const expRef = passResSnap.data()?.bookingReference
+          ? db.collection('bookings').doc(passResSnap.data().bookingReference)
+          : null;
+        const expired = await queueExpiredBookingCleanup(expRef);
+        if (!expired) {
+          throw new FirestoreError(409, `Passenger ${p.fullName || p.name || p.email} already has an active booking for this trip.`);
+        }
       }
     }
 
@@ -445,8 +656,13 @@ export async function createBookingFirestore({
         .where('status', 'in', [BookingStatusEnum.PENDING, BookingStatusEnum.UNDER_REVIEW, BookingStatusEnum.CONFIRMED]);
       const activeBookingsSnap = await transaction.get(activeBookingsQuery);
 
-      activeBookingsSnap.forEach((doc) => {
+      for (const doc of activeBookingsSnap.docs) {
+        alreadyReadDocs.set(doc.ref.path, doc);
         const bData = doc.data();
+        if (isBookingEligibleForPendingExpiry(bData, nowMillis)) {
+          await queueExpiredBookingCleanup(doc.ref);
+          continue;
+        }
         if (Array.isArray(bData.passengers)) {
           for (const p of bData.passengers) {
             if (p.email && passengerEmails.includes(p.email.toLowerCase())) {
@@ -454,13 +670,25 @@ export async function createBookingFirestore({
             }
           }
         }
-      });
+      }
     }
 
     // 4. Read userTripLockRef
     const userTripLockSnap = await transaction.get(userTripLockRef);
 
-    // 5. Create the booking document (All writes start here)
+    // 5. All reads complete -> execute atomic expiry cleanups first, skipping docs overwritten below
+    const skipDocPaths = new Set();
+    for (const seatNum of seats) {
+      skipDocPaths.add(db.collection('seatReservations').doc(`${tripId}_${seatNum}`).path);
+    }
+    for (const pHash of passengerHashList) {
+      skipDocPaths.add(db.collection('tripPassengerReservations').doc(`${tripId}_${pHash}`).path);
+    }
+    for (const plan of expiredCleanupsByRef.values()) {
+      applyExpiredBookingCleanupInTransaction(transaction, plan, nowMillis, skipDocPaths);
+    }
+
+    // 6. Create the booking document
     const bookingData = {
       id: generatedReference,
       reference: generatedReference,
@@ -468,6 +696,7 @@ export async function createBookingFirestore({
       tripId,
       idempotencyKey,
       status: BookingStatusEnum.PENDING,
+      pendingExpiresAt: pendingExpiresAtTimestamp,
       seats,
       passengers: passengers.map((p) => ({
         seatNumber: p.seatNumber,
@@ -503,7 +732,7 @@ export async function createBookingFirestore({
 
     transaction.set(bookingRef, bookingData);
 
-    // 6. Create seat reservations & delete seat locks
+    // 7. Create seat reservations & delete seat locks
     for (const seatNum of seats) {
       const lockDocId = `${tripId}_${seatNum}`;
       const reservationRef = db.collection('seatReservations').doc(lockDocId);
@@ -514,6 +743,7 @@ export async function createBookingFirestore({
         seatNumber: seatNum,
         bookingReference: generatedReference,
         userId: customerUid,
+        pendingExpiresAt: pendingExpiresAtTimestamp,
         createdAt: FieldValue.serverTimestamp()
       });
 
@@ -685,9 +915,7 @@ export async function getAdminDashboardMetricsFirestore(tripId) {
   const db = getDb();
   const targetTripId = tripId || CANONICAL_TRIP_ID;
 
-  const reservationsQuery = targetTripId
-    ? db.collection('seatReservations').where('tripId', '==', targetTripId)
-    : db.collection('seatReservations');
+  const activeResMap = await getActiveSeatReservationsFirestore(targetTripId).catch(() => new Map());
 
   const locksQuery = targetTripId
     ? db.collection('seatLocks').where('tripId', '==', targetTripId)
@@ -697,9 +925,8 @@ export async function getAdminDashboardMetricsFirestore(tripId) {
     ? db.collection('trips').doc(targetTripId).collection('seats').where('enabled', '==', false)
     : null;
 
-  const [bookingsSnap, reservationsSnap, locksSnap, seatsSnap] = await Promise.all([
+  const [bookingsSnap, locksSnap, seatsSnap] = await Promise.all([
     db.collection('bookings').select('tripId', 'status', 'payment.status').get().catch(() => db.collection('bookings').get()),
-    reservationsQuery.get(),
     locksQuery.get(),
     seatsQuery ? seatsQuery.get().catch(() => null) : null
   ]);
@@ -727,7 +954,7 @@ export async function getAdminDashboardMetricsFirestore(tripId) {
     paymentCounts[payStatus] = (paymentCounts[payStatus] || 0) + 1;
   });
 
-  const allocatedSeats = reservationsSnap.size;
+  const allocatedSeats = activeResMap.size;
 
   let lockedSeats = 0;
   const nowMillis = Date.now();
@@ -865,9 +1092,9 @@ export async function getAdminBookingsFirestore({ tripId, page = 1, pageSize = 5
   return { bookings: paginated, page, pageSize, total };
 }
 
-export async function updateAdminBookingStatusFirestore({ reference, status, adminId: _adminId }) {
-  guardTestWrites('Admin booking status update');
-  const db = getDb();
+export async function updateAdminBookingStatusFirestore({ reference, status, adminId: _adminId, dbOverride = null }) {
+  if (!dbOverride) guardTestWrites('Admin booking status update');
+  const db = dbOverride || getDb();
   const docRef = db.collection('bookings').doc(reference);
 
   let updated = null;
@@ -888,6 +1115,9 @@ export async function updateAdminBookingStatusFirestore({ reference, status, adm
       status,
       updatedAt: FieldValue.serverTimestamp()
     };
+    if (status !== BookingStatusEnum.PENDING) {
+      updates.pendingExpiresAt = null;
+    }
 
     if (status === BookingStatusEnum.CONFIRMED) {
       if (b.payment?.status === PaymentStatusEnum.VERIFIED) {
@@ -960,9 +1190,9 @@ export async function updateAdminBookingStatusFirestore({ reference, status, adm
   };
 }
 
-export async function updateAdminPaymentStatusFirestore({ reference, status, adminId: _adminId, adminName }) {
-  guardTestWrites('Admin payment status update');
-  const db = getDb();
+export async function updateAdminPaymentStatusFirestore({ reference, status, adminId: _adminId, adminName, dbOverride = null }) {
+  if (!dbOverride) guardTestWrites('Admin payment status update');
+  const db = dbOverride || getDb();
   const docRef = db.collection('bookings').doc(reference);
 
   let updated = null;
@@ -975,6 +1205,13 @@ export async function updateAdminPaymentStatusFirestore({ reference, status, adm
     }
 
     const b = snap.data();
+    if (
+      [BookingStatusEnum.CANCELLED, BookingStatusEnum.REJECTED].includes(b.status) &&
+      [PaymentStatusEnum.INSTRUCTIONS_SENT, PaymentStatusEnum.REPORTED, PaymentStatusEnum.VERIFIED].includes(status)
+    ) {
+      throw new FirestoreError(409, `Cannot update payment status for a booking that is already ${b.status}.`);
+    }
+
     const currentStatus = b.payment?.status || PaymentStatusEnum.PENDING;
 
     if (currentStatus !== status && !paymentTransitions[currentStatus]?.includes(status)) {
@@ -995,6 +1232,9 @@ export async function updateAdminPaymentStatusFirestore({ reference, status, adm
       payment: paymentUpdates,
       updatedAt: FieldValue.serverTimestamp()
     };
+    if (status !== PaymentStatusEnum.PENDING) {
+      updates.pendingExpiresAt = null;
+    }
 
     if (status === PaymentStatusEnum.VERIFIED && b.status === BookingStatusEnum.CONFIRMED) {
       if (!b.ticket?.id || b.ticket?.revokedAt) {

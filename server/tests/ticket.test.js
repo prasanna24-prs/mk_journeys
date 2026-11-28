@@ -1,8 +1,14 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import puppeteer from 'puppeteer';
 import QRCode from 'qrcode';
-import { afterEach, describe, expect, it } from 'vitest';
+import request from 'supertest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { app } from '../src/app.js';
+import { auth, firestore } from '../src/firebase.js';
 import {
   clearTicketLogoCacheForTesting,
+  escapeHtml,
   formatTicketDateTime,
   getDefaultTicketLogoDataUrl,
   renderTicketHtml,
@@ -163,4 +169,117 @@ describe('dynamic ticket rendering', () => {
       await browser.close();
     }
   }, 20_000);
+});
+
+describe('ticket preview XSS and sandbox hardening (Finding #1)', () => {
+  it('escapeHtml safely handles null, undefined, non-string values, tags, quotes and event attributes', () => {
+    expect(escapeHtml(null)).toBe('');
+    expect(escapeHtml(undefined)).toBe('');
+    expect(escapeHtml(21)).toBe('21');
+    expect(escapeHtml(true)).toBe('true');
+    expect(escapeHtml('<script>alert("xss")</script>')).toBe('&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;');
+    expect(escapeHtml(`" onclick='alert(1)'`)).toBe('&quot; onclick=&#39;alert(1)&#39;');
+  });
+
+  it('escapes HTML tags, script injections, event-handler injections, and malformed seat numbers in renderTicketHtml', () => {
+    const html = renderTicketHtml({
+      reference: 'MK-XSS"</title><script>alert(1)</script>',
+      ticketId: 'tok" onmouseover="alert(1)',
+      companyName: 'MK <b onclick=alert(1)>CO</b>',
+      websiteName: 'Trip</style><script>alert(2)</script>',
+      passengers: [
+        { name: '<script>alert(1)</script>', seatNumber: '1" onclick="alert(1)' },
+        { name: '" onfocus="alert(2)" autofocus="', seatNumber: '<img src=x onerror=alert(3)>' },
+        { name: null, seatNumber: undefined }
+      ],
+      bookedAt: new Date('2026-11-16T05:23:00.000Z'),
+      paymentStatus: 'PAYMENT VERIFIED',
+      qrDataUrl: 'javascript:alert(1)',
+      logoDataUrl: 'javascript:alert(2)',
+      verificationUrl: 'javascript:alert(3)',
+      downloadUrl: '//evil.example/steal',
+      ticketFooter: '<svg onload=alert(4)>',
+      supportContact: '" onmouseenter="alert(5)'
+    });
+
+    // No executable scripts or unescaped inline event handler attributes on any HTML element
+    const htmlWithStrippedAttrStrings = html.replace(/"[^"]*"/g, '""').replace(/'[^']*'/g, "''");
+    expect(html).not.toMatch(/<script\b/i);
+    expect(htmlWithStrippedAttrStrings).not.toMatch(/<[^>]+\son[a-z]+\s*=/i);
+    expect(html).not.toContain('javascript:');
+    expect(html).not.toContain('//evil.example');
+
+    // Escaped dangerous strings remain inert text
+    expect(html).toContain('&lt;script&gt;alert(1)&lt;/script&gt;');
+    expect(html).toContain('Seat 1&quot; onclick=&quot;alert(1)');
+    expect(html).toContain('Seat &lt;img src=x onerror=alert(3)&gt;');
+    expect(html).toContain('&lt;svg onload=alert(4)&gt;');
+  });
+
+  it('serves ticket preview with strict script-free Content-Security-Policy and X-Content-Type-Options', async () => {
+    const verifySpy = vi.spyOn(auth, 'verifyIdToken').mockResolvedValue({
+      uid: 'preview-customer-uid',
+      email: 'preview@example.test',
+      email_verified: true
+    });
+    const bookingSnapshot = {
+      exists: true,
+      id: 'MK-SEC-PREVIEW',
+      data: () => ({
+        reference: 'MK-SEC-PREVIEW',
+        userId: 'preview-customer-uid',
+        status: 'CONFIRMED',
+        createdAt: new Date('2026-11-16T05:23:00.000Z'),
+        passengers: [{ fullName: '<img src=x onerror=alert(1)>', seatNumber: 3 }],
+        payment: { status: 'VERIFIED' },
+        ticket: { id: 'safe-opaque-ticket-token', revokedAt: null }
+      })
+    };
+    const collectionSpy = vi.spyOn(firestore, 'collection').mockImplementation((name) => {
+      if (name === 'bookings') {
+        return {
+          doc: () => ({ get: async () => bookingSnapshot })
+        };
+      }
+      return {
+        doc: () => ({
+          get: async () => ({ exists: false }),
+          set: async () => {}
+        })
+      };
+    });
+
+    try {
+      const res = await request(app)
+        .get('/api/tickets/MK-SEC-PREVIEW/preview')
+        .set('Authorization', 'Bearer mock-token');
+
+      expect(res.status).toBe(200);
+      expect(res.headers['content-type']).toContain('text/html');
+      expect(res.headers['x-content-type-options']).toBe('nosniff');
+      expect(res.headers['content-security-policy']).toContain("script-src 'none'");
+      expect(res.headers['content-security-policy']).toContain("default-src 'none'");
+      expect(res.headers['content-security-policy']).toContain("frame-ancestors 'self'");
+      expect(res.text).not.toMatch(/<script\b/i);
+      expect(res.text).not.toMatch(/<[^>]+\son[a-z]+\s*=/i);
+      expect(res.text).toContain('&lt;img src=x onerror=alert(1)&gt;');
+    } finally {
+      verifySpy.mockRestore();
+      collectionSpy.mockRestore();
+    }
+  });
+
+  it('configures TicketPreviewModal in src/App.jsx with restrictive sandbox="" and zero inline fitTicket script injection', () => {
+    const source = readFileSync(new URL('../../src/App.jsx', import.meta.url), 'utf8');
+    const modalSlice = source.slice(
+      source.indexOf('function TicketPreviewModal'),
+      source.indexOf('function ProfilePage')
+    );
+
+    expect(modalSlice).toContain('sandbox=""');
+    expect(modalSlice).not.toContain('allow-scripts');
+    expect(modalSlice).not.toContain('allow-same-origin');
+    expect(modalSlice).not.toContain('<script>');
+    expect(modalSlice).toContain('ResizeObserver');
+  });
 });

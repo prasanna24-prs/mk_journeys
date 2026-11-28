@@ -218,7 +218,7 @@ emulatorDescribe('Stage 14C: Administrator Activity Logs (Firestore)', () => {
         .set('Authorization', 'Bearer customer-token');
 
       expect(res.status).toBe(403);
-      expect(res.body).toMatchObject({ message: 'Administrator access is required.' });
+      expect(res.body).toEqual({ message: 'Administrator access is not permitted.' });
     });
 
     it('allows verified administrator to retrieve paginated activity logs', async () => {

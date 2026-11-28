@@ -13,7 +13,7 @@ import {
   sendCustomerBookingCancelledEmail,
   sendCustomerBookingRejectedEmail
 } from './mail.js';
-import { bookingReference, csvCell, encryptAadhaar, hashToken, newOpaqueToken, safePublicUrl } from './utils.js';
+import { bookingReference, csvCell, encryptAadhaar, hashToken, maskPassengerName, newOpaqueToken, safePublicUrl } from './utils.js';
 import { formatTicketDateTime, getDefaultTicketLogoDataUrl, renderTicketHtml } from './ticket.js';
 import {
   enqueueWhatsAppNotification,
@@ -153,7 +153,10 @@ const encryptedAadhaar = (value) => {
 const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', config.nodeEnv === 'production' ? 1 : false);
-app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
+app.use(helmet({
+  crossOriginResourcePolicy: { policy: 'cross-origin' },
+  referrerPolicy: { policy: 'strict-origin-when-cross-origin' }
+}));
 app.use(compression());
 app.use(cors({
   origin(origin, callback) {
@@ -184,32 +187,25 @@ app.use((req, _res, next) => {
   next();
 });
 
-const authLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  limit: 10,
-  standardHeaders: 'draft-7',
-  legacyHeaders: false,
-  message: { message: 'Too many attempts. Please wait and try again.' }
-});
-const recoveryLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  limit: 5,
-  standardHeaders: 'draft-7',
-  legacyHeaders: false,
-  message: { message: 'Too many account recovery attempts. Please wait and try again.' }
-});
-const resendVerificationLimiter = rateLimit({
-  windowMs: 60 * 60 * 1000,
-  limit: 3,
-  standardHeaders: 'draft-7',
-  legacyHeaders: false,
-  message: { message: 'Too many verification requests. Please try again later.' }
-});
 const bookingLimiter = rateLimit({
   windowMs: 60 * 1000,
   limit: 20,
   standardHeaders: 'draft-7',
   legacyHeaders: false
+});
+const publicVerifyLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: 60,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: { message: 'Too many verification requests. Please wait a minute and try again.' }
+});
+const ticketRenderLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: 30,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: { message: 'Too many ticket requests. Please wait a minute and try again.' }
 });
 const webhookLimiter = rateLimit({
   windowMs: 60 * 1000,
@@ -334,6 +330,7 @@ app.get('/api/seats', asyncRoute(async (_req, res) => {
     contactEmail: settings.contactEmail,
     contactPhone: settings.contactPhone,
     maxPassengersPerBooking: settings.maxPassengersPerBooking,
+    maxConcurrentLocksPerUser: settings.maxConcurrentLocksPerUser,
     seatLockMinutes: settings.seatLockMinutes,
     seats
   });
@@ -353,7 +350,7 @@ app.post('/api/seats/lock', bookingLimiter, verifyCustomerToken, asyncRoute(asyn
       seatNumber,
       userId: req.customer.uid,
       ttlMinutes: settings.seatLockMinutes,
-      maxPassengers: settings.maxPassengersPerBooking
+      maxConcurrentLocks: settings.maxConcurrentLocksPerUser ?? 6
     });
   } catch (err) {
     if (err.status) throw new HttpError(err.status, err.message);
@@ -435,7 +432,8 @@ app.post('/api/bookings', bookingLimiter, verifyCustomerToken, asyncRoute(async 
       passengers: preparedPassengers,
       idempotencyKey: body.idempotencyKey,
       whatsappConsent: body.whatsappConsent,
-      maxPassengers: settings.maxPassengersPerBooking
+      maxPassengers: settings.maxPassengersPerBooking,
+      pendingBookingExpiryMinutes: settings.pendingBookingExpiryMinutes
     });
   } catch (err) {
     if (err.status) throw new HttpError(err.status, err.message);
@@ -549,7 +547,8 @@ app.get('/api/profile', asyncRoute(async (req, res) => {
             if (firestore) {
               const docSnap = await firestore.collection('admins').doc(decoded.uid).get();
               if (!docSnap.exists || docSnap.data()?.active !== true) {
-                throw new HttpError(403, 'Administrator account is deactivated or inactive.');
+                console.warn('Admin profile GET rejected.', { reason: docSnap.exists ? 'inactive-admin' : 'missing-admin-profile' });
+                throw new HttpError(403, 'Administrator access is not permitted.');
               }
               const d = docSnap.data();
               adminName = d.name || adminName;
@@ -589,7 +588,8 @@ app.put('/api/profile', asyncRoute(async (req, res) => {
               const docRef = firestore.collection('admins').doc(decoded.uid);
               const docSnap = await docRef.get();
               if (!docSnap.exists || docSnap.data()?.active !== true) {
-                throw new HttpError(403, 'Administrator account is deactivated or inactive.');
+                console.warn('Admin profile PUT rejected.', { reason: docSnap.exists ? 'inactive-admin' : 'missing-admin-profile' });
+                throw new HttpError(403, 'Administrator access is not permitted.');
               }
               await docRef.set({
                 name: body.name,
@@ -613,7 +613,7 @@ app.put('/api/profile', asyncRoute(async (req, res) => {
   throw new HttpError(401, 'Sign in is required.');
 }));
 
-app.get('/api/tickets/verify/:token', asyncRoute(async (req, res) => {
+app.get('/api/tickets/verify/:token', publicVerifyLimiter, asyncRoute(async (req, res) => {
   const token = z.string().min(1).max(200).parse(req.params.token);
   try {
     const fsTicket = await verifyTicketTokenFirestore(token);
@@ -624,14 +624,14 @@ app.get('/api/tickets/verify/:token', asyncRoute(async (req, res) => {
           b.ticket?.id &&
           !b.ticket?.revokedAt) {
         const passengers = (b.passengers || []).map((passenger) => ({
-          name: passenger.fullName || passenger.name,
+          name: maskPassengerName(passenger.fullName || passenger.name),
           seatNumber: passenger.seatNumber
         })).sort((left, right) => left.seatNumber - right.seatNumber);
 
+        res.setHeader('Cache-Control', 'no-store');
         res.json({
           valid: true,
           reference: b.reference,
-          ticketId: b.ticket.id,
           status: 'CONFIRMED',
           paymentStatus: 'Payment Verified',
           bookedAt: formatTicketDateTime(b.createdAt?.toDate ? b.createdAt.toDate() : new Date(b.createdAt)),
@@ -857,14 +857,19 @@ async function createTicketHtml(booking) {
   });
 }
 
-app.get('/api/tickets/:reference/preview', asyncRoute(async (req, res) => {
+app.get('/api/tickets/:reference/preview', ticketRenderLimiter, asyncRoute(async (req, res) => {
   const booking = await loadIssuedTicket(req, req.params.reference);
   const html = await createTicketHtml(booking);
   res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader(
+    'Content-Security-Policy',
+    "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; font-src 'none'; script-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
+  );
   res.type('html').send(html);
 }));
 
-app.get('/api/tickets/:reference/download', asyncRoute(async (req, res) => {
+app.get('/api/tickets/:reference/download', ticketRenderLimiter, asyncRoute(async (req, res) => {
   const booking = await loadIssuedTicket(req, req.params.reference);
   const html = await createTicketHtml(booking);
   const pdf = await generateTicketPdf(html);
@@ -1299,15 +1304,27 @@ app.use((error, req, res, _next) => {
     res.status(400).json({ message: 'Please check the submitted information.', errors: error.issues.map((issue) => ({ field: issue.path.join('.'), message: issue.message })) });
     return;
   }
-  if (error instanceof HttpError || (error && typeof error.status === 'number' && error.status >= 400 && error.status < 600)) {
+  if (error && (error.type === 'entity.parse.failed' || (error instanceof SyntaxError && error.status === 400))) {
+    res.status(400).json({ message: 'Invalid JSON request body.' });
+    return;
+  }
+  if (error && (error.type === 'entity.too.large' || error.status === 413)) {
+    res.status(413).json({ message: 'Request payload is too large.' });
+    return;
+  }
+  if (error instanceof HttpError && ((error.status >= 400 && error.status < 500) || error.status === 503)) {
     res.status(error.status).json({ message: error.message });
+    return;
+  }
+  if (error && typeof error.status === 'number' && error.status >= 400 && error.status < 500) {
+    res.status(error.status).json({ message: 'The request could not be processed.' });
     return;
   }
   const errorName = error instanceof Error ? error.name : 'UnknownError';
   const rawErrorCode = error && typeof error === 'object' && 'code' in error && typeof error.code === 'string'
     ? error.code
     : undefined;
-  const errorCode = rawErrorCode && /^[A-Z0-9_]{1,32}$/.test(rawErrorCode) ? rawErrorCode : undefined;
+  const errorCode = rawErrorCode && /^[A-Z0-9_-]{1,32}$/i.test(rawErrorCode) ? rawErrorCode : undefined;
   const routePath = req.route?.path;
   const route = typeof routePath === 'string' && routePath.startsWith('/api/') ? routePath : undefined;
   console.error('Unhandled API error.', {

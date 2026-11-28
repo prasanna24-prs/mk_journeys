@@ -12,6 +12,9 @@ import {
   signOut,
   updateProfile
 } from 'firebase/auth';
+import { DISPOSABLE_EMAIL_DOMAINS, isDisposableEmail } from '../../shared/disposableEmail.js';
+
+export { DISPOSABLE_EMAIL_DOMAINS, isDisposableEmail };
 
 export const EXPECTED_FIREBASE_PROJECT_ID = 'mk-journeys-5cf75';
 const PLACEHOLDER_API_KEY = 'AIzaSy-PLACEHOLDER-KEY-PLEASE-CONFIGURE';
@@ -89,7 +92,7 @@ export function mapFirebaseError(error) {
     case 'auth/user-not-found':
       return 'The email address or password you entered is incorrect.';
     case 'auth/email-already-in-use':
-      return 'An account already exists with this email address. Please sign in instead.';
+      return 'Unable to complete registration with these details. Please verify your information, sign in if you already have an account, or use password recovery.';
     case 'auth/weak-password':
       return 'Password should be at least 12 characters long.';
     case 'auth/invalid-email':
@@ -190,8 +193,12 @@ export async function signInWithEmail(email, password) {
  * @returns {Promise<import('firebase/auth').User>}
  */
 export async function registerWithEmail(email, password, displayName = '', phone = '') {
+  const normalizedEmail = typeof email === 'string' ? email.trim() : '';
+  if (isDisposableEmail(normalizedEmail)) {
+    throw new Error('Please use a permanent personal or business email address. Disposable email domains are not permitted.');
+  }
   assertFirebaseConfigured();
-  const credential = await createUserWithEmailAndPassword(auth, email.trim(), password);
+  const credential = await createUserWithEmailAndPassword(auth, normalizedEmail, password);
   const user = credential.user;
 
   if (displayName && displayName.trim()) {

@@ -1,4 +1,5 @@
 import { createCipheriv, createHash, randomBytes, randomUUID } from 'node:crypto';
+export { DISPOSABLE_EMAIL_DOMAINS, extractEmailDomain, isDisposableEmail } from '../../shared/disposableEmail.js';
 
 export function newOpaqueToken(bytes = 32) {
   return randomBytes(bytes).toString('base64url');
@@ -27,4 +28,18 @@ export function csvCell(value) {
 
 export function safePublicUrl(path) {
   return new URL(path, process.env.PUBLIC_APP_URL || process.env.WEB_ORIGIN || 'http://localhost:5173').toString();
+}
+
+export function maskPassengerName(name) {
+  const cleaned = String(name ?? '').trim().replace(/\s+/g, ' ');
+  if (!cleaned) return 'Passenger';
+  return cleaned
+    .split(' ')
+    .map((part) => {
+      if (part.length <= 1) return '*';
+      if (part.length === 2) return `${part[0]}*`;
+      const visible = part.length >= 5 ? part.slice(0, 2) : part.slice(0, 1);
+      return `${visible}***`;
+    })
+    .join(' ');
 }

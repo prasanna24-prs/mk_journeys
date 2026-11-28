@@ -18,6 +18,7 @@ export const SeatSelectionPage = ({ user, onNavigate, onNotice }) => {
   const [contactEmail, setContactEmail] = useState('');
   const [contactPhone, setContactPhone] = useState('');
   const [maxPassengersPerBooking, setMaxPassengersPerBooking] = useState(21);
+  const [maxConcurrentLocks, setMaxConcurrentLocks] = useState(6);
   const restoredSeat = useRef(false);
   const seatSyncRef = useRef(new Map());
   const inFlightLocksRef = useRef(new Map());
@@ -36,6 +37,7 @@ export const SeatSelectionPage = ({ user, onNavigate, onNotice }) => {
       setContactEmail(current.contactEmail);
       setContactPhone(current.contactPhone);
       setMaxPassengersPerBooking(current.maxPassengersPerBooking);
+      setMaxConcurrentLocks(current.maxConcurrentLocksPerUser ?? 6);
       setMaxLockSeconds(current.seatLockMinutes * 60);
       setError('');
     } catch (reason) {
@@ -192,6 +194,10 @@ export const SeatSelectionPage = ({ user, onNavigate, onNotice }) => {
     }
 
     // Selection flow
+    if (selected.length >= maxConcurrentLocks) {
+      onNotice({ kind: 'info', text: `You can hold at most ${maxConcurrentLocks} seat${maxConcurrentLocks === 1 ? '' : 's'} at a time.` });
+      return;
+    }
     if (selected.length >= maxPassengersPerBooking) {
       onNotice({ kind: 'info', text: `A booking can include at most ${maxPassengersPerBooking} passenger${maxPassengersPerBooking === 1 ? '' : 's'}.` });
       return;
@@ -204,7 +210,7 @@ export const SeatSelectionPage = ({ user, onNavigate, onNotice }) => {
       return updated;
     });
     syncSeat(seat.number, true);
-  }, [bookingOpen, maxPassengersPerBooking, onNavigate, onNotice, selected, syncSeat, user]);
+  }, [bookingOpen, maxConcurrentLocks, maxPassengersPerBooking, onNavigate, onNotice, selected, syncSeat, user]);
 
   const removeSeat = useCallback((number) => {
     setSelected((prev) => {

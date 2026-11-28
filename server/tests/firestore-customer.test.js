@@ -401,7 +401,7 @@ emulatorDescribe('Firestore Booking Creation & Admin Workflow', () => {
         ttlMinutes: 5,
         maxPassengers: 1
       })
-    ).rejects.toThrow(/A booking can include at most 1 passenger/);
+    ).rejects.toThrow(/You can hold at most 1 seat at a time/);
 
     // Clean up
     await firestore.collection('seatLocks').doc(`${multiTripId}_1`).delete().catch(() => {});

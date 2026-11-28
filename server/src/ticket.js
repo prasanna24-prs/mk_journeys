@@ -69,8 +69,8 @@ export function formatTicketDateTime(date) {
   }).format(date);
 }
 
-function escapeHtml(value) {
-  return value.replace(/[&<>"']/g, (char) => ({
+export function escapeHtml(value) {
+  return String(value ?? '').replace(/[&<>"']/g, (char) => ({
     '&': '&amp;',
     '<': '&lt;',
     '>': '&gt;',
@@ -79,18 +79,43 @@ function escapeHtml(value) {
   })[char] || char);
 }
 
-export function renderTicketHtml(ticket) {
-  const passengerRows = ticket.passengers.map((passenger) =>
-    `<div class="passenger"><div><small>Name:</small><strong>${escapeHtml(passenger.name)}</strong></div><div><small>Booked Seat:</small><strong>Seat ${passenger.seatNumber}</strong></div></div>`
-  ).join('');
-  const logo = ticket.logoDataUrl
-    ? `<img src="${escapeHtml(ticket.logoDataUrl)}" alt="${escapeHtml(ticket.companyName || 'MK JOURNEYS')} logo">`
-    : `MK<span class="logo-plane" aria-hidden="true">✈</span>`;
-  const logoClass = ticket.logoDataUrl ? ' logo-image' : '';
+function sanitizeImageDataUrl(value) {
+  const text = typeof value === 'string' ? value.trim() : '';
+  return /^data:image\/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(text) ? text : '';
+}
 
-  const extraPassengers = Math.max(0, ticket.passengers.length - 1);
-  const pageHeight = getTicketPageHeightMm(ticket.passengers.length);
-  const extraScreenHeight = extraPassengers * TICKET_PASSENGER_ROW_PX;
+function sanitizeTicketLinkUrl(value, fallback = '#') {
+  const text = typeof value === 'string' ? value.trim() : '';
+  if (!text) return fallback;
+  if (text.startsWith('/') && !text.startsWith('//')) return text;
+  try {
+    const parsed = new URL(text);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.toString();
+    }
+  } catch {}
+  return fallback;
+}
+
+export function renderTicketHtml(ticket) {
+  const safeTicket = ticket && typeof ticket === 'object' ? ticket : {};
+  const passengerList = Array.isArray(safeTicket.passengers) ? safeTicket.passengers : [];
+  const passengerRows = passengerList.map((passenger) =>
+    `<div class="passenger"><div><small>Name:</small><strong>${escapeHtml(passenger?.name)}</strong></div><div><small>Booked Seat:</small><strong>Seat ${escapeHtml(passenger?.seatNumber)}</strong></div></div>`
+  ).join('');
+  const safeLogoDataUrl = sanitizeImageDataUrl(safeTicket.logoDataUrl);
+  const logo = safeLogoDataUrl
+    ? `<img src="${escapeHtml(safeLogoDataUrl)}" alt="${escapeHtml(safeTicket.companyName || 'MK JOURNEYS')} logo">`
+    : `MK<span class="logo-plane" aria-hidden="true">✈</span>`;
+  const logoClass = safeLogoDataUrl ? ' logo-image' : '';
+
+  const safeQrDataUrl = sanitizeImageDataUrl(safeTicket.qrDataUrl);
+  const safeVerificationUrl = sanitizeTicketLinkUrl(safeTicket.verificationUrl);
+  const safeDownloadUrl = sanitizeTicketLinkUrl(safeTicket.downloadUrl);
+
+  const extraPassengers = Math.max(0, passengerList.length - 1);
+  const pageHeight = Number(getTicketPageHeightMm(passengerList.length)) || TICKET_BASE_HEIGHT_MM;
+  const extraScreenHeight = Math.max(0, Math.trunc(extraPassengers * TICKET_PASSENGER_ROW_PX));
 
   return `<!doctype html>
 <html lang="en" style="--pdf-width:${TICKET_PAGE_WIDTH_MM}mm;--pdf-height:${pageHeight}mm;--extra-height:${extraScreenHeight}px">
@@ -98,7 +123,7 @@ export function renderTicketHtml(ticket) {
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
-  <title>MK JOURNEYS ticket ${escapeHtml(ticket.reference)}</title>
+  <title>MK JOURNEYS ticket ${escapeHtml(safeTicket.reference)}</title>
   <style>
     @page { size: ${TICKET_PAGE_WIDTH_MM}mm ${pageHeight}mm; margin: 0; }
     * { box-sizing: border-box; }
@@ -191,31 +216,30 @@ export function renderTicketHtml(ticket) {
   <div class="preview">
     <main class="ticket" aria-label="MK JOURNEYS booking ticket">
       <header class="ticket-head">
-        <div class="logo${logoClass}" aria-label="${escapeHtml(ticket.companyName || 'MK JOURNEYS')} logo">${logo}</div>
-        <div class="brand">${escapeHtml(ticket.companyName || 'MK JOURNEYS')}</div>
-        <div class="subtitle">${escapeHtml(ticket.websiteName || 'STRANGERS TRIP')}</div>
+        <div class="logo${logoClass}" aria-label="${escapeHtml(safeTicket.companyName || 'MK JOURNEYS')} logo">${logo}</div>
+        <div class="brand">${escapeHtml(safeTicket.companyName || 'MK JOURNEYS')}</div>
+        <div class="subtitle">${escapeHtml(safeTicket.websiteName || 'STRANGERS TRIP')}</div>
         <h1>Booking Ticket</h1>
       </header>
       <section class="ticket-content">
-        <div class="booking-id"><strong>BOOKING ID:</strong> ${escapeHtml(ticket.reference)}</div>
+        <div class="booking-id"><strong>BOOKING ID:</strong> ${escapeHtml(safeTicket.reference)}</div>
         <div class="passengers">${passengerRows}</div>
         <section class="qr-panel" aria-label="Ticket verification">
           <div class="qr-header">
             <div class="qr-title">QR</div>
-            <span class="payment-status">${escapeHtml(ticket.paymentStatus)}</span>
+            <span class="payment-status">${escapeHtml(safeTicket.paymentStatus)}</span>
           </div>
-          <div class="qr-frame"><img src="${escapeHtml(ticket.qrDataUrl)}" alt="Secure ticket verification QR code"></div>
+          <div class="qr-frame">${safeQrDataUrl ? `<img src="${escapeHtml(safeQrDataUrl)}" alt="Secure ticket verification QR code">` : ''}</div>
           <div class="booked-time">Booked Time and Date:</div>
-          <div class="booked-date">${escapeHtml(formatTicketDateTime(ticket.bookedAt))}</div>
-          <div class="ticket-id">Ticket ID: ${escapeHtml(ticket.ticketId)}</div>
+          <div class="booked-date">${escapeHtml(formatTicketDateTime(safeTicket.bookedAt instanceof Date ? safeTicket.bookedAt : new Date(safeTicket.bookedAt || Date.now())))}</div>
+          <div class="ticket-id">Ticket ID: ${escapeHtml(safeTicket.ticketId)}</div>
         </section>
       </section>
-      <footer class="ticket-footer">${escapeHtml(ticket.ticketFooter || 'Scan the QR code to verify your ticket')}${ticket.supportContact ? `<small class="ticket-support">${escapeHtml(ticket.supportContact)}</small>` : ''}</footer>
+      <footer class="ticket-footer">${escapeHtml(safeTicket.ticketFooter || 'Scan the QR code to verify your ticket')}${safeTicket.supportContact ? `<small class="ticket-support">${escapeHtml(safeTicket.supportContact)}</small>` : ''}</footer>
     </main>
     <nav class="ticket-actions" aria-label="Ticket actions">
-      <a href="${escapeHtml(ticket.verificationUrl)}">Verify ticket</a>
-      <a href="${escapeHtml(ticket.downloadUrl)}" download>Download PDF</a>
-      <button type="button" onclick="window.print()">Print ticket</button>
+      <a href="${escapeHtml(safeVerificationUrl)}">Verify ticket</a>
+      <a href="${escapeHtml(safeDownloadUrl)}" download>Download PDF</a>
     </nav>
   </div>
 </body>

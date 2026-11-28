@@ -585,13 +585,9 @@ function AuthPage({ admin = false, onNavigate, onLogin, onNotice }) {
       if (admin) {
         const fbUser = await signInWithEmail(String(body.email || ''), String(body.password || ''));
         const tokenResult = await fbUser.getIdTokenResult(true);
-        if (tokenResult.claims.admin !== true || tokenResult.claims.role !== 'ADMIN') {
+        if (tokenResult.claims.admin !== true || tokenResult.claims.role !== 'ADMIN' || !fbUser.emailVerified) {
           await logOutFirebase();
-          throw new Error('This account does not have administrator privileges.');
-        }
-        if (!fbUser.emailVerified) {
-          await logOutFirebase();
-          throw new Error('Email verification is required before administrator access is permitted.');
+          throw new Error('Administrator authentication failed. Please verify your credentials and account access.');
         }
         const adminData = {
           id: fbUser.uid,
@@ -675,7 +671,10 @@ function AuthPage({ admin = false, onNavigate, onLogin, onNotice }) {
       onNavigate(next?.startsWith('/') && !next.startsWith('//') ? next : '/profile');
     } catch (reason) {
       if (admin) {
-        setError(reason instanceof Error ? reason.message : 'Unable to sign in right now.');
+        const message = reason?.code === 'auth/network-request-failed' || reason?.code === 'auth/too-many-requests'
+          ? mapFirebaseError(reason)
+          : null;
+        setError(message || 'Administrator authentication failed. Please verify your credentials and account access.');
       } else {
         const message = mapFirebaseError(reason);
         setError(message || 'Unable to sign in right now. Please check your credentials and try again.');
@@ -851,7 +850,7 @@ function TicketVerificationPage({ token }) {
       <div className="ticket-valid-heading"><BadgeCheck size={19} /><strong>Ticket valid</strong></div>
       <dl>
         <div><dt>Booking ID</dt><dd>{ticket.reference}</dd></div>
-        <div><dt>Ticket ID</dt><dd className="ticket-verification-id">{ticket.ticketId}</dd></div>
+        {ticket.ticketId && <div><dt>Ticket ID</dt><dd className="ticket-verification-id">{ticket.ticketId}</dd></div>}
         <div><dt>Passenger and seat</dt><dd>{ticket.passengers.map((passenger) => <span className="verified-passenger" key={`${passenger.seatNumber}-${passenger.name}`}>{passenger.name} · Seat {passenger.seatNumber}</span>)}</dd></div>
         <div><dt>Booked time and date</dt><dd>{ticket.bookedAt}</dd></div>
         <div><dt>Booking status</dt><dd>{ticket.status.replaceAll('_', ' ')}</dd></div>
@@ -959,7 +958,9 @@ function TicketPreviewModal({ reference, onClose }) {
   const [downloading, setDownloading] = useState(false);
   const [retryCount, setRetryCount] = useState(0);
   const [closing, setClosing] = useState(false);
+  const [previewSize, setPreviewSize] = useState({ width: 0, height: 0 });
   const closeButtonRef = useRef(null);
+  const previewContainerRef = useRef(null);
   const closeTimerRef = useRef(null);
   const closingRef = useRef(false);
 
@@ -979,8 +980,19 @@ function TicketPreviewModal({ reference, onClose }) {
       if (event.key === 'Escape') requestClose();
     };
     window.addEventListener('keydown', handleKeyDown);
+    const container = previewContainerRef.current;
+    let resizeObserver = null;
+    if (container && typeof ResizeObserver !== 'undefined') {
+      const updateSize = () => {
+        setPreviewSize({ width: container.clientWidth, height: container.clientHeight });
+      };
+      updateSize();
+      resizeObserver = new ResizeObserver(updateSize);
+      resizeObserver.observe(container);
+    }
 
     return () => {
+      resizeObserver?.disconnect();
       document.body.style.overflow = previousOverflow;
       window.removeEventListener('keydown', handleKeyDown);
       if (closeTimerRef.current !== null) window.clearTimeout(closeTimerRef.current);
@@ -1020,33 +1032,12 @@ function TicketPreviewModal({ reference, onClose }) {
           .replace(/&/g, '&amp;')
           .replace(/"/g, '&quot;');
         const previewFit = `<style>
-          html, body { width: 100%; height: 100%; min-height: 0; margin: 0; padding: 0; overflow: hidden; background: #101319; }
-          body { display: grid; place-items: center; }
-          .preview { position: relative; display: block; margin: auto; gap: 0; }
-          .ticket { position: absolute; top: 0; left: 0; width: 440px; max-width: none; margin: 0; transform-origin: top left; }
+          html, body { width: 440px; min-height: 0; margin: 0; padding: 0; overflow-x: hidden; overflow-y: auto; background: #101319; }
+          body { display: block; }
+          .preview { position: relative; display: block; width: 440px; margin: 0; gap: 0; }
+          .ticket { width: 440px; max-width: none; margin: 0; }
           .ticket-actions { display: none; }
-        </style>
-        <script>
-          (() => {
-            const fitTicket = () => {
-              const ticket = document.querySelector('.ticket');
-              const preview = document.querySelector('.preview');
-              if (!ticket || !preview) return;
-              ticket.style.transform = 'none';
-              const width = ticket.offsetWidth;
-              const height = ticket.offsetHeight;
-              if (!width || !height) return;
-              const scale = Math.min(1, window.innerWidth / width, window.innerHeight / height);
-              ticket.style.transform = 'scale(' + scale + ')';
-              preview.style.width = (width * scale) + 'px';
-              preview.style.height = (height * scale) + 'px';
-            };
-            window.addEventListener('resize', fitTicket);
-            window.addEventListener('load', fitTicket);
-            new ResizeObserver(fitTicket).observe(document.documentElement);
-            fitTicket();
-          })();
-        </script>`;
+        </style>`;
         const htmlWithApiBase = html.replace(/<\/head>/i, `<base href="${baseUrl}">${previewFit}</head>`);
         setTicketHtml(htmlWithApiBase);
       } catch (reason) {
@@ -1100,6 +1091,12 @@ function TicketPreviewModal({ reference, onClose }) {
     }
   };
 
+  const extraHeightMatch = /--extra-height:(\d+)px/.exec(ticketHtml);
+  const ticketDocHeight = 660 + (extraHeightMatch ? Number(extraHeightMatch[1]) : 0);
+  const ticketScale = previewSize.width && previewSize.height
+    ? Math.min(1, previewSize.width / 440, previewSize.height / ticketDocHeight)
+    : 1;
+
   return <div
     className={`ticket-modal-backdrop${closing ? ' is-closing' : ''}`}
     onClick={(event) => { if (event.target === event.currentTarget) requestClose(); }}
@@ -1118,13 +1115,21 @@ function TicketPreviewModal({ reference, onClose }) {
             <p>{previewLoading ? 'Loading your original secure digital ticket…' : previewError}</p>
             {previewError && <button className="ticket-preview-retry" type="button" onClick={() => setRetryCount((count) => count + 1)}>Try again</button>}
           </div>
-          <div className="ticket-preview-face ticket-preview-document">
-            {ticketHtml && <iframe
-              title={`MK JOURNEYS ticket preview for ${reference}`}
-              srcDoc={ticketHtml}
-              sandbox="allow-scripts allow-same-origin allow-modals"
-              onLoad={() => setTicketReady(true)}
-            />}
+          <div className="ticket-preview-face ticket-preview-document" ref={previewContainerRef} style={{ display: 'grid', placeItems: 'center' }}>
+            {ticketHtml && <div style={{ width: `${Math.round(440 * ticketScale)}px`, height: `${Math.round(ticketDocHeight * ticketScale)}px`, overflow: 'hidden' }}>
+              <iframe
+                title={`MK JOURNEYS ticket preview for ${reference}`}
+                srcDoc={ticketHtml}
+                sandbox=""
+                onLoad={() => setTicketReady(true)}
+                style={{
+                  width: '440px',
+                  height: `${ticketDocHeight}px`,
+                  transform: `scale(${ticketScale})`,
+                  transformOrigin: 'top left'
+                }}
+              />
+            </div>}
           </div>
         </div>
       </div>
@@ -1625,6 +1630,7 @@ function AdminSettingsPage({ onDirtyChange, onProfileUpdated }) {
             <div className="settings-card-heading"><div><h3>Booking limits</h3><p>These limits are validated by the booking API.</p></div></div>
             <div className="settings-field-grid">
               <label>Maximum passengers per booking<input type="number" min={1} max={21} value={settings.maxPassengersPerBooking} onChange={(event) => updateSetting('maxPassengersPerBooking', Number(event.target.value))} /><small>Between 1 and 21 seats.</small></label>
+              <label>Maximum concurrent seat locks per user<input type="number" min={1} max={21} value={settings.maxConcurrentLocksPerUser ?? 6} onChange={(event) => updateSetting('maxConcurrentLocksPerUser', Number(event.target.value))} /><small>Default 6. Increase up to 21 for large group bookings.</small></label>
               <label>Temporary seat-lock duration (minutes)<input type="number" min={1} max={30} value={settings.seatLockMinutes} onChange={(event) => updateSetting('seatLockMinutes', Number(event.target.value))} /><small>Existing locks expire at their original deadline.</small></label>
             </div>
           </section>

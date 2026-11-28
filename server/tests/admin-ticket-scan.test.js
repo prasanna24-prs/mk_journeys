@@ -433,8 +433,9 @@ emulatorDescribe('Stage 14D: Administrator ticket scanning & management (Firesto
   it('keeps the public verification response limited and supports manual booking-reference lookup', async () => {
     const publicResponse = await request(app).get(`/api/tickets/verify/${encodeURIComponent(rawToken)}`);
     expect(publicResponse.status).toBe(200);
-    const publicPassenger = publicResponse.body.passengers.find((passenger) => passenger.name === 'Scanner Passenger 1');
-    expect(publicPassenger).toEqual({ name: 'Scanner Passenger 1', seatNumber: 1 });
+    const publicPassenger = publicResponse.body.passengers.find((passenger) => passenger.seatNumber === 1);
+    expect(publicPassenger).toEqual({ name: 'Sc*** Pa*** *', seatNumber: 1 });
+    expect(publicResponse.body).not.toHaveProperty('ticketId');
     expect(publicPassenger).not.toHaveProperty('email');
     expect(publicPassenger).not.toHaveProperty('address');
     expect(publicResponse.body).not.toHaveProperty('payment');

@@ -391,7 +391,7 @@ describe('Stage 13C.2: Administrator Authentication Security Hardening', () => {
       }
     });
 
-    it('rejects expired administrator tokens (HTTP 401 token-expired)', async () => {
+    it('rejects expired administrator tokens with normalized HTTP 401', async () => {
       const mockAuth = {
         verifyIdToken: vi.fn().mockRejectedValue({ code: 'auth/id-token-expired' })
       };
@@ -408,14 +408,11 @@ describe('Stage 13C.2: Administrator Authentication Security Hardening', () => {
 
       expect(mockAuth.verifyIdToken).toHaveBeenCalledWith('expired.token.jwt', true);
       expect(res.status).toHaveBeenCalledWith(401);
-      expect(res.json).toHaveBeenCalledWith({
-        message: 'Your session has expired. Please sign in again.',
-        code: 'token-expired'
-      });
+      expect(res.json).toHaveBeenCalledWith({ message: 'Sign in is required.' });
       expect(next).not.toHaveBeenCalled();
     });
 
-    it('rejects revoked administrator tokens immediately (HTTP 401 token-revoked)', async () => {
+    it('rejects revoked administrator tokens immediately with normalized HTTP 401', async () => {
       const mockAuth = {
         verifyIdToken: vi.fn().mockRejectedValue({ code: 'auth/id-token-revoked' })
       };
@@ -432,14 +429,11 @@ describe('Stage 13C.2: Administrator Authentication Security Hardening', () => {
 
       expect(mockAuth.verifyIdToken).toHaveBeenCalledWith('revoked.token.jwt', true);
       expect(res.status).toHaveBeenCalledWith(401);
-      expect(res.json).toHaveBeenCalledWith({
-        message: 'Your session has been revoked. Please sign in again.',
-        code: 'token-revoked'
-      });
+      expect(res.json).toHaveBeenCalledWith({ message: 'Sign in is required.' });
       expect(next).not.toHaveBeenCalled();
     });
 
-    it('rejects valid customer tokens without administrator claims (HTTP 403)', async () => {
+    it('rejects valid customer tokens without administrator claims with normalized HTTP 403', async () => {
       const mockAuth = {
         verifyIdToken: vi.fn().mockResolvedValue({
           uid: 'customer-user-123',
@@ -460,11 +454,11 @@ describe('Stage 13C.2: Administrator Authentication Security Hardening', () => {
       await middleware(req, res, next);
 
       expect(res.status).toHaveBeenCalledWith(403);
-      expect(res.json).toHaveBeenCalledWith({ message: 'Administrator access is required.' });
+      expect(res.json).toHaveBeenCalledWith({ message: 'Administrator access is not permitted.' });
       expect(next).not.toHaveBeenCalled();
     });
 
-    it('rejects tokens with unverified administrator email accounts (HTTP 403)', async () => {
+    it('rejects tokens with unverified administrator email accounts with normalized HTTP 403', async () => {
       const mockAuth = {
         verifyIdToken: vi.fn().mockResolvedValue({
           uid: 'admin-unverified-123',
@@ -486,14 +480,11 @@ describe('Stage 13C.2: Administrator Authentication Security Hardening', () => {
       await middleware(req, res, next);
 
       expect(res.status).toHaveBeenCalledWith(403);
-      expect(res.json).toHaveBeenCalledWith({
-        message: 'Email verification is required before administrator operations are permitted.',
-        verificationRequired: true
-      });
+      expect(res.json).toHaveBeenCalledWith({ message: 'Administrator access is not permitted.' });
       expect(next).not.toHaveBeenCalled();
     });
 
-    it('rejects administrator tokens if Firestore admin profile is missing (HTTP 403)', async () => {
+    it('rejects administrator tokens if Firestore admin profile is missing with normalized HTTP 403', async () => {
       const mockAuth = {
         verifyIdToken: vi.fn().mockResolvedValue({
           uid: 'admin-missing-profile',
@@ -522,11 +513,11 @@ describe('Stage 13C.2: Administrator Authentication Security Hardening', () => {
       await middleware(req, res, next);
 
       expect(res.status).toHaveBeenCalledWith(403);
-      expect(res.json).toHaveBeenCalledWith({ message: 'Administrator profile does not exist.' });
+      expect(res.json).toHaveBeenCalledWith({ message: 'Administrator access is not permitted.' });
       expect(next).not.toHaveBeenCalled();
     });
 
-    it('rejects inactive administrator accounts in Firestore (HTTP 403)', async () => {
+    it('rejects inactive administrator accounts in Firestore with normalized HTTP 403', async () => {
       const mockAuth = {
         verifyIdToken: vi.fn().mockResolvedValue({
           uid: 'admin-inactive',
@@ -558,7 +549,7 @@ describe('Stage 13C.2: Administrator Authentication Security Hardening', () => {
       await middleware(req, res, next);
 
       expect(res.status).toHaveBeenCalledWith(403);
-      expect(res.json).toHaveBeenCalledWith({ message: 'Administrator account is deactivated or inactive.' });
+      expect(res.json).toHaveBeenCalledWith({ message: 'Administrator access is not permitted.' });
       expect(next).not.toHaveBeenCalled();
     });
   });
@@ -592,7 +583,7 @@ describe('Stage 13C.2: Administrator Authentication Security Hardening', () => {
           .set('Authorization', 'Bearer inactive-admin-token');
 
         expect(response.status).toBe(403);
-        expect(response.body.message).toMatch(/deactivated or inactive/);
+        expect(response.body).toEqual({ message: 'Administrator access is not permitted.' });
       } finally {
         auth.verifyIdToken = originalVerify;
       }
@@ -616,7 +607,7 @@ describe('Stage 13C.2: Administrator Authentication Security Hardening', () => {
           .send({ name: 'Tampered Name', phone: '+919999999999' });
 
         expect(response.status).toBe(403);
-        expect(response.body.message).toMatch(/deactivated or inactive/);
+        expect(response.body).toEqual({ message: 'Administrator access is not permitted.' });
       } finally {
         auth.verifyIdToken = originalVerify;
       }
@@ -792,7 +783,7 @@ describe('Stage 13C.2: Administrator Authentication Security Hardening', () => {
           .set('Authorization', 'Bearer customer-token');
 
         expect(response.status).toBe(403);
-        expect(response.body).toMatchObject({ message: 'Administrator access is required.' });
+        expect(response.body).toEqual({ message: 'Administrator access is not permitted.' });
       } finally {
         auth.verifyIdToken = originalVerify;
       }

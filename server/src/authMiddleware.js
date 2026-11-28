@@ -1,4 +1,5 @@
 import { auth, firestore } from './firebase.js';
+import { isDisposableEmail } from './utils.js';
 
 export class AuthError extends Error {
   constructor(status, message, extra = {}) {
@@ -63,6 +64,11 @@ export async function verifyCustomerToken(req, res, next) {
     // Prevent administrator accounts from performing customer booking/lock actions
     if (decodedToken.admin === true || decodedToken.role === 'ADMIN') {
       return res.status(403).json({ message: 'Administrator accounts cannot perform customer actions.' });
+    }
+
+    // Reject dedicated disposable email domains on customer write operations
+    if (decodedToken.email && isDisposableEmail(decodedToken.email)) {
+      return res.status(403).json({ message: 'Please use a permanent email address to complete this action.' });
     }
 
     // Attach server-controlled customer identity derived exclusively from the verified token
@@ -154,30 +160,30 @@ export function createVerifyAdminTokenMiddleware(customAuth, customFirestore) {
         decodedToken = await authClient.verifyIdToken(token, true);
       } catch (error) {
         const code = error?.code || '';
-        if (code === 'auth/id-token-expired') {
-          return res.status(401).json({ message: 'Your session has expired. Please sign in again.', code: 'token-expired' });
-        }
-        if (code === 'auth/id-token-revoked') {
-          return res.status(401).json({ message: 'Your session has been revoked. Please sign in again.', code: 'token-revoked' });
-        }
-        return res.status(401).json({ message: 'Invalid authentication credentials. Please sign in again.' });
+        const reason = code === 'auth/id-token-expired'
+          ? 'token-expired'
+          : code === 'auth/id-token-revoked'
+            ? 'token-revoked'
+            : 'invalid-token';
+        console.warn('Admin authentication rejected.', { reason });
+        return res.status(401).json({ message: 'Sign in is required.' });
       }
 
       if (!decodedToken || !decodedToken.uid) {
-        return res.status(401).json({ message: 'Authentication failed. Invalid token claims.' });
+        console.warn('Admin authentication rejected.', { reason: 'missing-uid' });
+        return res.status(401).json({ message: 'Sign in is required.' });
       }
 
       // Enforce administrator custom claims
       if (decodedToken.admin !== true || decodedToken.role !== 'ADMIN') {
-        return res.status(403).json({ message: 'Administrator access is required.' });
+        console.warn('Admin authorization rejected.', { reason: 'missing-admin-claims' });
+        return res.status(403).json({ message: 'Administrator access is not permitted.' });
       }
 
       // Enforce email verification
       if (decodedToken.email_verified !== true) {
-        return res.status(403).json({
-          message: 'Email verification is required before administrator operations are permitted.',
-          verificationRequired: true
-        });
+        console.warn('Admin authorization rejected.', { reason: 'email-unverified' });
+        return res.status(403).json({ message: 'Administrator access is not permitted.' });
       }
 
       // Verify administrator profile in Firestore
@@ -187,12 +193,14 @@ export function createVerifyAdminTokenMiddleware(customAuth, customFirestore) {
 
       const adminDoc = await firestoreClient.collection('admins').doc(decodedToken.uid).get();
       if (!adminDoc.exists) {
-        return res.status(403).json({ message: 'Administrator profile does not exist.' });
+        console.warn('Admin authorization rejected.', { reason: 'missing-admin-profile' });
+        return res.status(403).json({ message: 'Administrator access is not permitted.' });
       }
 
       const adminData = adminDoc.data() || {};
       if (adminData.active !== true) {
-        return res.status(403).json({ message: 'Administrator account is deactivated or inactive.' });
+        console.warn('Admin authorization rejected.', { reason: 'inactive-admin' });
+        return res.status(403).json({ message: 'Administrator access is not permitted.' });
       }
 
       // Attach trusted administrator context derived exclusively from verified token and Firestore

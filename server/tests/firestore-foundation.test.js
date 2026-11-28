@@ -263,7 +263,7 @@ describe('Stage 14B.2A: Firestore Foundation & Concurrency Verification', () => 
           ttlMinutes: 10,
           maxPassengers: 2
         })
-      ).rejects.toThrow(/A booking can include at most 2 passengers/);
+      ).rejects.toThrow(/You can hold at most 2 seats at a time/);
     });
 
     it('allows lock refresh without counting as an additional seat', async () => {
